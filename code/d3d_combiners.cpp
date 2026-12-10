@@ -276,15 +276,15 @@ static void DumpCombiners()
 static void D3DState_ApplyD3DCombiner( TNTCombinerReplacement *pRep )
 {
 	for ( int i = 0; i < pRep->numD3DCombiners; ++i ) {
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_COLOROP, pRep->D3DCombiner[i].colorOp );
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_COLORARG1, pRep->D3DCombiner[i].colorArg1 );
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_COLORARG2, pRep->D3DCombiner[i].colorArg2 );
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_COLORARG0, pRep->D3DCombiner[i].colorArg3 );
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_ALPHAOP, pRep->D3DCombiner[i].alphaOp );
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_ALPHAARG1, pRep->D3DCombiner[i].alphaArg1 );
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_ALPHAARG2, pRep->D3DCombiner[i].alphaArg2 );
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_ALPHAARG0, pRep->D3DCombiner[i].alphaArg3 );
-		D3DGlobal.pDevice->SetTextureStageState( i, D3DTSS_RESULTARG, pRep->D3DCombiner[i].resultArg );
+		D3DCache_SetTextureStageState( i, D3DTSS_COLOROP, pRep->D3DCombiner[i].colorOp );
+		D3DCache_SetTextureStageState( i, D3DTSS_COLORARG1, pRep->D3DCombiner[i].colorArg1 );
+		D3DCache_SetTextureStageState( i, D3DTSS_COLORARG2, pRep->D3DCombiner[i].colorArg2 );
+		D3DCache_SetTextureStageState( i, D3DTSS_COLORARG0, pRep->D3DCombiner[i].colorArg3 );
+		D3DCache_SetTextureStageState( i, D3DTSS_ALPHAOP, pRep->D3DCombiner[i].alphaOp );
+		D3DCache_SetTextureStageState( i, D3DTSS_ALPHAARG1, pRep->D3DCombiner[i].alphaArg1 );
+		D3DCache_SetTextureStageState( i, D3DTSS_ALPHAARG2, pRep->D3DCombiner[i].alphaArg2 );
+		D3DCache_SetTextureStageState( i, D3DTSS_ALPHAARG0, pRep->D3DCombiner[i].alphaArg3 );
+		D3DCache_SetTextureStageState( i, D3DTSS_RESULTARG, pRep->D3DCombiner[i].resultArg );
 	}
 	D3DState.TextureState.currentCombinerCount = pRep->numD3DCombiners;
 }

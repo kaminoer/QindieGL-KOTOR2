@@ -22,6 +22,7 @@
 #include "d3d_global.hpp"
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // Blending states
@@ -32,6 +33,12 @@
 
 OPENGL_API void WINAPI glAlphaFunc( GLenum func, GLclampf ref )
 {
+	tracePrintf("glAlphaFunc(func=0x%x, ref=%f)\n", func, ref);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_ALPHA_FUNC; e.e[0] = func; e.f[1] = ref;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	DWORD dfunc = UTIL_GLtoD3DCmpFunc(func);
 	if (dfunc != D3DState.ColorBufferState.alphaTestFunc) {
 		D3DState.ColorBufferState.alphaTestFunc = dfunc;
@@ -47,6 +54,12 @@ OPENGL_API void WINAPI glAlphaFunc( GLenum func, GLclampf ref )
 
 OPENGL_API void WINAPI glBlendFunc( GLenum sfactor, GLenum dfactor )
 {
+	tracePrintf("glBlendFunc(src=0x%x, dst=0x%x)\n", sfactor, dfactor);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_BLEND_FUNC; e.e[0] = sfactor; e.e[1] = dfactor;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if (D3DState.ColorBufferState.glBlendSrc != sfactor) {
 		D3DState.ColorBufferState.glBlendSrc = sfactor;
 		DWORD sfunc = UTIL_GLtoD3DBlendFunc(sfactor);
@@ -110,13 +123,20 @@ OPENGL_API void WINAPI glBlendEquation( GLenum mode )
 	}
 }
 
-OPENGL_API void WINAPI glLogicOp( GLenum )
+OPENGL_API void WINAPI glLogicOp( GLenum opcode )
 {
-	logPrintf("WARNING: glLogicOp is not supported\n");
+	D3DState.ColorBufferState.logicOp = opcode;
+	// D3D9 does not natively support logic ops; state is tracked for queries
 }
 
 OPENGL_API void WINAPI glFogfv( GLenum pname, const GLfloat *params )
 {
+	tracePrintf("glFogfv(0x%x, %f)\n", pname, params ? params[0] : 0.0f);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_FOGFV; e.e[0] = pname; e.f[1] = params[0]; e.f[2] = params[1]; e.f[3] = params[2];
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	switch (pname) {
 	case GL_FOG_MODE:
 		switch ((GLenum)params[0]) {
@@ -175,6 +195,12 @@ OPENGL_API void WINAPI glFogfv( GLenum pname, const GLfloat *params )
 
 OPENGL_API void WINAPI glFogf( GLenum pname, GLfloat param )
 {
+	tracePrintf("glFogf(0x%x, %f)\n", pname, param);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_FOGF; e.e[0] = pname; e.f[1] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	GLfloat fparams[4];
 	fparams[0] = param;
 	glFogfv( pname, fparams );
@@ -182,6 +208,12 @@ OPENGL_API void WINAPI glFogf( GLenum pname, GLfloat param )
 
 OPENGL_API void WINAPI glFogi( GLenum pname, GLint param )
 {
+	tracePrintf("glFogi(0x%x, %d)\n", pname, param);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_FOGI; e.e[0] = pname; e.i[1] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	GLfloat fparams[4];
 	fparams[0] = (GLfloat)param;
 	glFogfv( pname, fparams );

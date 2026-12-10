@@ -23,6 +23,7 @@
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
 #include "d3d_matrix_stack.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // Light operations
@@ -101,13 +102,19 @@ OPENGL_API void WINAPI glGetLightiv( GLenum light, GLenum pname, GLint *params )
 
 OPENGL_API void WINAPI glLightModelf( GLenum pname, GLfloat param )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_LIGHT_MODELF; e.e[0] = pname; e.f[1] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	switch( pname ) {
 	case GL_LIGHT_MODEL_LOCAL_VIEWER:
 		D3DState.LightingState.lightModelLocalViewer =( param > 0 ) ? TRUE : FALSE;
 		D3DState_SetRenderState( D3DRS_LOCALVIEWER, D3DState.LightingState.lightModelLocalViewer );
 		break;
 	case GL_LIGHT_MODEL_TWO_SIDE:
-		logPrintf( "WARNING: glLightModelf - GL_LIGHT_MODEL_TWO_SIDE is not supported\n" );
+		D3DState.LightingState.lightModelTwoSide =( param > 0 ) ? TRUE : FALSE;
+		D3DState_SetRenderState( D3DRS_TWOSIDEDSTENCILMODE, D3DState.LightingState.lightModelTwoSide );
 		break;
 	default:
 		logPrintf( "WARNING: glLightModelf - bad pname 0x%x\n", pname );
@@ -117,6 +124,11 @@ OPENGL_API void WINAPI glLightModelf( GLenum pname, GLfloat param )
 }
 OPENGL_API void WINAPI glLightModelfv( GLenum pname, const GLfloat *params )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_LIGHT_MODELFV; e.e[0] = pname; e.f[1] = params[0]; e.f[2] = params[1]; e.f[3] = params[2];
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	switch( pname ) {
 	case GL_LIGHT_MODEL_AMBIENT:
 		D3DState.LightingState.lightModelAmbient = D3DCOLOR_ARGB( QINDIEGL_CLAMP( params[3] * 255.0f ),
@@ -124,6 +136,12 @@ OPENGL_API void WINAPI glLightModelfv( GLenum pname, const GLfloat *params )
 																 QINDIEGL_CLAMP( params[1] * 255.0f ),
 																 QINDIEGL_CLAMP( params[2] * 255.0f ) );
 		D3DState_SetRenderState( D3DRS_AMBIENT, D3DState.LightingState.lightModelAmbient );
+		break;
+	case GL_LIGHT_MODEL_LOCAL_VIEWER:
+		glLightModelf( pname, params[0] );
+		break;
+	case GL_LIGHT_MODEL_TWO_SIDE:
+		glLightModelf( pname, params[0] );
 		break;
 	default:
 		logPrintf( "WARNING: glLightModelfv - bad pname 0x%x\n", pname );
@@ -146,6 +164,11 @@ OPENGL_API void WINAPI glLightModeliv( GLenum pname, const GLint *params )
 }
 OPENGL_API void WINAPI glLightf( GLenum light, GLenum pname, GLfloat param )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_LIGHTF; e.e[0] = light; e.e[1] = pname; e.f[2] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	int lightIndex = light - GL_LIGHT0;
 	if( lightIndex < 0 || lightIndex >= IMPL_MAX_LIGHTS ) {
 		logPrintf( "WARNING: glLightf - bad light index %i\n", lightIndex );
@@ -174,9 +197,16 @@ OPENGL_API void WINAPI glLightf( GLenum light, GLenum pname, GLfloat param )
 		D3DGlobal.lastError = E_INVALIDARG;
 		return;
 	}
+	D3DState.LightingState.lightModified[lightIndex] = TRUE;
 }
 OPENGL_API void WINAPI glLightfv( GLenum light, GLenum pname, const GLfloat *params )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_LIGHTFV; e.e[0] = light; e.e[1] = pname; e.f[2] = params[0]; e.f[3] = params[1];
+		if (pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR || pname == GL_POSITION) { e.f[4] = params[2]; e.f[5] = params[3]; }
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	int lightIndex = light - GL_LIGHT0;
 	if( lightIndex < 0 || lightIndex >= IMPL_MAX_LIGHTS ) {
 		logPrintf( "WARNING: glLightfv - bad light index %i\n", lightIndex );
@@ -210,9 +240,23 @@ OPENGL_API void WINAPI glLightfv( GLenum light, GLenum pname, const GLfloat *par
 			lpos.x = params[0];
 			lpos.y = params[1];
 			lpos.z = params[2];
-			
+
+			// In standard D3D: VIEW=identity, so transform by full MV gives eye-space = world-space.
+			// In Remix split mode: VIEW is non-identity, D3D will re-transform light pos by VIEW,
+			// so we must provide world-space positions by transforming by WORLD (= MV * VIEW^-1).
+			const D3DXMATRIX *lightTransform;
+			D3DXMATRIX worldMtx;
+			if (D3DGlobal.settings.remixProfile && D3DState.TransformState.haveViewMatrix) {
+				D3DXMATRIX viewInv;
+				D3DXMatrixInverse(&viewInv, nullptr, &D3DState.TransformState.savedViewMatrix);
+				D3DXMatrixMultiply(&worldMtx, D3DGlobal.modelviewMatrixStack->top(), &viewInv);
+				lightTransform = &worldMtx;
+			} else {
+				lightTransform = D3DGlobal.modelviewMatrixStack->top();
+			}
+
 			if( params[3] == 0.0f ) {
-				D3DXVec3TransformNormal( &lresult, &lpos, D3DGlobal.modelviewMatrixStack->top( ) );
+				D3DXVec3TransformNormal( &lresult, &lpos, lightTransform );
 				D3DState.LightingState.lightType[lightIndex] = D3DLIGHT_DIRECTIONAL;
 				D3DState.LightingState.lightPosition[lightIndex].x = -lresult.x;
 				D3DState.LightingState.lightPosition[lightIndex].y = -lresult.y;
@@ -221,7 +265,7 @@ OPENGL_API void WINAPI glLightfv( GLenum light, GLenum pname, const GLfloat *par
 				lpos.x /= params[3];
 				lpos.y /= params[3];
 				lpos.z /= params[3];
-				D3DXVec3TransformCoord( &lresult, &lpos, D3DGlobal.modelviewMatrixStack->top( ) );
+				D3DXVec3TransformCoord( &lresult, &lpos, lightTransform );
 				D3DState.LightingState.lightType[lightIndex] = D3DLIGHT_POINT;
 				D3DState.LightingState.lightPosition[lightIndex].x = lresult.x;
 				D3DState.LightingState.lightPosition[lightIndex].y = lresult.y;
@@ -235,7 +279,15 @@ OPENGL_API void WINAPI glLightfv( GLenum light, GLenum pname, const GLfloat *par
 			lpos.x = params[0];
 			lpos.y = params[1];
 			lpos.z = params[2];
-			D3DXVec3TransformNormal( &D3DState.LightingState.lightDirection[lightIndex], &lpos, D3DGlobal.modelviewMatrixStack->top( ) );
+			// Same world-space fix as GL_POSITION for Remix split mode
+			if (D3DGlobal.settings.remixProfile && D3DState.TransformState.haveViewMatrix) {
+				D3DXMATRIX viewInv, worldMtx;
+				D3DXMatrixInverse(&viewInv, nullptr, &D3DState.TransformState.savedViewMatrix);
+				D3DXMatrixMultiply(&worldMtx, D3DGlobal.modelviewMatrixStack->top(), &viewInv);
+				D3DXVec3TransformNormal( &D3DState.LightingState.lightDirection[lightIndex], &lpos, &worldMtx );
+			} else {
+				D3DXVec3TransformNormal( &D3DState.LightingState.lightDirection[lightIndex], &lpos, D3DGlobal.modelviewMatrixStack->top( ) );
+			}
 		}
 		break;
 	case GL_CONSTANT_ATTENUATION:
@@ -259,6 +311,7 @@ OPENGL_API void WINAPI glLightfv( GLenum light, GLenum pname, const GLfloat *par
 		D3DGlobal.lastError = E_INVALIDARG;
 		return;
 	}
+	D3DState.LightingState.lightModified[lightIndex] = TRUE;
 }
 OPENGL_API void WINAPI glLighti( GLenum light, GLenum pname, GLint param )
 {

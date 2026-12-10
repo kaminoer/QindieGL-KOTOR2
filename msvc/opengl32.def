@@ -358,6 +358,7 @@ EXPORTS
 	wglSetPixelFormat = wrap_wglSetPixelFormat
 	wglShareLists = wrap_wglShareLists
 	wglSwapBuffers = wrap_wglSwapBuffers
+	SwapBuffers = wrap_wglSwapBuffers
 	wglSwapLayerBuffers = wrap_wglSwapLayerBuffers
 	wglUseFontBitmapsA = wrap_wglUseFontBitmapsA
 	wglUseFontBitmapsW = wrap_wglUseFontBitmapsW

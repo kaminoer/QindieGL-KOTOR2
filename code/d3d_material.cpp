@@ -22,6 +22,7 @@
 #include "d3d_global.hpp"
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // Materials
@@ -31,6 +32,12 @@
 
 OPENGL_API void WINAPI glColorMaterial( GLenum face, GLenum mode )
 {
+	tracePrintf("glColorMaterial(0x%x, 0x%x)\n", face, mode);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR_MATERIAL; e.e[0] = face; e.e[1] = mode;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	static bool warningPrinted = false;
 
 	if( face != GL_FRONT_AND_BACK ) {
@@ -48,6 +55,11 @@ OPENGL_API void WINAPI glColorMaterial( GLenum face, GLenum mode )
 
 OPENGL_API void WINAPI glMaterialf( GLenum face, GLenum pname, GLfloat param )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_MATERIALF; e.e[0] = face; e.e[1] = pname; e.f[2] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	static bool warningPrinted = false;
 
 	if( face != GL_FRONT_AND_BACK ) {
@@ -75,6 +87,11 @@ OPENGL_API void WINAPI glMateriali( GLenum face, GLenum pname, GLint param )
 
 OPENGL_API void WINAPI glMaterialfv( GLenum face, GLenum pname, const GLfloat *params )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_MATERIALFV; e.e[0] = face; e.e[1] = pname; e.f[2] = params[0]; e.f[3] = params[1]; e.f[4] = params[2]; e.f[5] = params[3];
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	static bool warningPrinted = false;
 
 	if( face != GL_FRONT_AND_BACK ) {

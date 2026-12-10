@@ -22,6 +22,7 @@
 #include "d3d_global.hpp"
 #include "d3d_state.hpp"
 #include "d3d_matrix_stack.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // Some words about projection matrices
@@ -64,8 +65,10 @@
 
 static inline void CheckTexCoordOffset_Hack( bool ortho )
 {
-	if( !D3DGlobal.settings.texcoordFix )
+	if( !D3DGlobal.settings.texcoordFix || D3DGlobal.settings.halfPixelFix ) {
+		D3DState.TransformState.texcoordFixEnabled = FALSE;
 		return;
+	}
 
 	//HACK: OpenGL somehow offsets texcoords in 2D mode??!
 	//HACK: so we will create a workaround for it
@@ -82,6 +85,12 @@ static inline void CheckTexCoordOffset_Hack( bool ortho )
 
 OPENGL_API void WINAPI glMatrixMode( GLenum mode )
 {
+	tracePrintf("glMatrixMode(0x%x)\n", mode);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_MATRIX_MODE; e.e[0] = mode;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( D3DState.TransformState.matrixMode != mode )
 	{
 		D3DState.TransformState.matrixMode = mode;
@@ -92,9 +101,21 @@ OPENGL_API void WINAPI glMatrixMode( GLenum mode )
 
 OPENGL_API void WINAPI glLoadIdentity()
 {
+	tracePrintf("glLoadIdentity() mode=0x%x\n", D3DState.TransformState.matrixMode);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_LOAD_IDENTITY;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
 	D3DState.currentMatrixStack->load_identity( );
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = false;
+	if( D3DGlobal.settings.remixProfile && D3DState.TransformState.matrixMode == GL_MODELVIEW ) {
+		D3DState.TransformState.viewMatrixDirty = true;
+		D3DState.TransformState.haveViewMatrix = false;
+	}
 	CheckTexCoordOffset_Hack( false );
 }
 
@@ -127,6 +148,11 @@ static void ProjectionMatrix_GLtoD3D( FLOAT *m )
 
 OPENGL_API void WINAPI glLoadMatrixf( const GLfloat *m )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_LOAD_MATRIXF; memcpy(e.f, m, 16*sizeof(GLfloat));
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
 	bool b2Dproj = false;
 	if( D3DGlobal.settings.projectionFix ) {
@@ -140,6 +166,8 @@ OPENGL_API void WINAPI glLoadMatrixf( const GLfloat *m )
 		D3DState.currentMatrixStack->load( m );
 	}
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = !D3DGlobal.settings.projectionFix;
 	CheckTexCoordOffset_Hack( b2Dproj );
 }
 OPENGL_API void WINAPI glLoadMatrixd( const GLdouble *m )
@@ -157,13 +185,27 @@ OPENGL_API void WINAPI glLoadMatrixd( const GLdouble *m )
 	}
 	D3DState.currentMatrixStack->load( mf );
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = !D3DGlobal.settings.projectionFix;
 	CheckTexCoordOffset_Hack( b2Dproj );
 }
 OPENGL_API void WINAPI glMultMatrixf( const GLfloat *m )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_MULT_MATRIXF; memcpy(e.f, m, 16*sizeof(GLfloat));
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
+	if( g_bTraceLog && D3DState.TransformState.matrixMode == GL_MODELVIEW ) {
+		const GLfloat *p = m;
+		tracePrintf("glMultMatrixf(MV): [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f]\n",
+			p[0],p[1],p[2],p[3], p[4],p[5],p[6],p[7], p[8],p[9],p[10],p[11], p[12],p[13],p[14],p[15]);
+	}
 	D3DState.currentMatrixStack->multiply( m );
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = true;
 	CheckTexCoordOffset_Hack( false );
 }
 OPENGL_API void WINAPI glMultMatrixd( const GLdouble *m )
@@ -174,6 +216,8 @@ OPENGL_API void WINAPI glMultMatrixd( const GLdouble *m )
 		mf[i] =(FLOAT)m[i];
 	D3DState.currentMatrixStack->multiply( mf );
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = true;
 	CheckTexCoordOffset_Hack( false );
 }
 OPENGL_API void WINAPI glLoadTransposeMatrixf( const GLfloat *m )
@@ -190,6 +234,8 @@ OPENGL_API void WINAPI glLoadTransposeMatrixf( const GLfloat *m )
 	}
 	D3DState.currentMatrixStack->load( mt );
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = !D3DGlobal.settings.projectionFix;
 	CheckTexCoordOffset_Hack( b2Dproj );
 }
 OPENGL_API void WINAPI glLoadTransposeMatrixd( const GLdouble *m )
@@ -208,6 +254,8 @@ OPENGL_API void WINAPI glLoadTransposeMatrixd( const GLdouble *m )
 	}
 	D3DState.currentMatrixStack->load( mt );
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = !D3DGlobal.settings.projectionFix;
 	CheckTexCoordOffset_Hack( b2Dproj );
 }
 OPENGL_API void WINAPI glMultTransposeMatrixf( const GLfloat *m )
@@ -217,6 +265,8 @@ OPENGL_API void WINAPI glMultTransposeMatrixf( const GLfloat *m )
 	D3DXMatrixTranspose( &mt,(D3DXMATRIX*)m );
 	D3DState.currentMatrixStack->multiply( mt );
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = true;
 	CheckTexCoordOffset_Hack( false );
 }
 OPENGL_API void WINAPI glMultTransposeMatrixd( const GLdouble *m )
@@ -228,28 +278,54 @@ OPENGL_API void WINAPI glMultTransposeMatrixd( const GLdouble *m )
 			mt.m[i][j] =(FLOAT)m[i*4+j];
 	D3DState.currentMatrixStack->multiply( mt );
 	*D3DState.currentMatrixModified = true;
+	if( D3DState.TransformState.matrixMode == GL_PROJECTION )
+		D3DState.projectionIsGLConvention = true;
 	CheckTexCoordOffset_Hack( false );
 }
 OPENGL_API void WINAPI glFrustum( GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble zNear, GLdouble zFar )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_FRUSTUM; e.f[0]=(float)left; e.f[1]=(float)right; e.f[2]=(float)bottom; e.f[3]=(float)top; e.f[4]=(float)zNear; e.f[5]=(float)zFar;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
 	D3DXMATRIX m;
 	D3DXMatrixPerspectiveOffCenterRH( &m,(FLOAT)left,(FLOAT)right,(FLOAT)bottom,(FLOAT)top,(FLOAT)zNear,(FLOAT)zFar );
 	D3DState.currentMatrixStack->multiply( m );
 	*D3DState.currentMatrixModified = true;
+	D3DState.projectionIsGLConvention = false;
 	CheckTexCoordOffset_Hack( false );
 }
+static int s_orthoLogCount = 0;
 OPENGL_API void WINAPI glOrtho( GLdouble left, GLdouble right, GLdouble bottom, GLdouble top, GLdouble zNear, GLdouble zFar )
 {
+	tracePrintf("glOrtho(%f, %f, %f, %f, %f, %f)\n", left, right, bottom, top, zNear, zFar);
+	if (s_orthoLogCount < 50 && D3DGlobal.settings.borderlessFullscreen) {
+		logPrintf("glOrtho(%.1f, %.1f, %.1f, %.1f, %.1f, %.1f)\n", left, right, bottom, top, zNear, zFar);
+		s_orthoLogCount++;
+	}
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_ORTHO; e.f[0]=(float)left; e.f[1]=(float)right; e.f[2]=(float)bottom; e.f[3]=(float)top; e.f[4]=(float)zNear; e.f[5]=(float)zFar;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
 	D3DXMATRIX m;
 	D3DXMatrixOrthoOffCenterRH( &m,(FLOAT)left,(FLOAT)right,(FLOAT)bottom,(FLOAT)top,(FLOAT)zNear,(FLOAT)zFar );
 	D3DState.currentMatrixStack->multiply( m );
 	*D3DState.currentMatrixModified = true;
+	D3DState.projectionIsGLConvention = false;
 	CheckTexCoordOffset_Hack( true );
 }
 OPENGL_API void WINAPI glPopMatrix( void )
 {
+	tracePrintf("glPopMatrix() mode=0x%x\n", D3DState.TransformState.matrixMode);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_POP_MATRIX;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
 	HRESULT hr = D3DState.currentMatrixStack->pop( );
 	if( FAILED( hr ) ) D3DGlobal.lastError = hr;
@@ -257,13 +333,37 @@ OPENGL_API void WINAPI glPopMatrix( void )
 }
 OPENGL_API void WINAPI glPushMatrix( void )
 {
+	tracePrintf("glPushMatrix() mode=0x%x\n", D3DState.TransformState.matrixMode);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_PUSH_MATRIX;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
+	if( D3DGlobal.settings.remixProfile && D3DState.TransformState.viewMatrixDirty && D3DState.TransformState.matrixMode == GL_MODELVIEW ) {
+		D3DState.TransformState.savedViewMatrix = *(const D3DXMATRIX*)D3DGlobal.modelviewMatrixStack->top();
+		D3DState.TransformState.haveViewMatrix = true;
+		D3DState.TransformState.viewMatrixDirty = false;
+		if( g_bTraceLog ) {
+			const D3DXMATRIX &vm = D3DState.TransformState.savedViewMatrix;
+			tracePrintf("CaptureViewMatrix: [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f]\n",
+				vm(0,0),vm(0,1),vm(0,2),vm(0,3), vm(1,0),vm(1,1),vm(1,2),vm(1,3),
+				vm(2,0),vm(2,1),vm(2,2),vm(2,3), vm(3,0),vm(3,1),vm(3,2),vm(3,3));
+		}
+	}
 	HRESULT hr = D3DState.currentMatrixStack->push( );
 	if( FAILED( hr ) ) D3DGlobal.lastError = hr;
 }
 OPENGL_API void WINAPI glRotatef( GLfloat angle, GLfloat x, GLfloat y, GLfloat z )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_ROTATEF; e.f[0] = angle; e.f[1] = x; e.f[2] = y; e.f[3] = z;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
+	if( g_bTraceLog && D3DState.TransformState.matrixMode == GL_MODELVIEW )
+		tracePrintf("glRotatef(MV): angle=%.3f axis=(%.3f, %.3f, %.3f)\n", angle, x, y, z);
 	D3DXMATRIX m;
 	D3DXVECTOR3 v( x,y,z );
 	D3DXMatrixRotationAxis( &m, &v, D3DXToRadian( angle ) );
@@ -281,6 +381,11 @@ OPENGL_API void WINAPI glRotated( GLdouble angle, GLdouble x, GLdouble y, GLdoub
 }
 OPENGL_API void WINAPI glScalef( GLfloat x, GLfloat y, GLfloat z )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_SCALEF; e.f[0] = x; e.f[1] = y; e.f[2] = z;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
 	D3DXMATRIX m;
 	D3DXMatrixScaling( &m, x, y, z );
@@ -297,7 +402,14 @@ OPENGL_API void WINAPI glScaled( GLdouble x, GLdouble y, GLdouble z )
 }
 OPENGL_API void WINAPI glTranslatef( GLfloat x, GLfloat y, GLfloat z )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TRANSLATEF; e.f[0] = x; e.f[1] = y; e.f[2] = z;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if( !D3DState.currentMatrixStack ) return;
+	if( g_bTraceLog && D3DState.TransformState.matrixMode == GL_MODELVIEW )
+		tracePrintf("glTranslatef(MV): %.3f, %.3f, %.3f\n", x, y, z);
 	D3DXMATRIX m;
 	D3DXMatrixTranslation( &m, x, y, z );
 	D3DState.currentMatrixStack->multiply( m );

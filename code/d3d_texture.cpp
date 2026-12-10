@@ -25,6 +25,7 @@
 #include "d3d_object.hpp"
 #include "d3d_texture.hpp"
 #include "d3d_pixels.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // Texturing
@@ -61,6 +62,84 @@ D3DTextureObject :: D3DTextureObject( GLuint gl_index )
 	m_priority = 0;
 	m_lodBias = 0;
 	m_glIndex = gl_index;
+	memset( &m_dbg, 0, sizeof(m_dbg) );
+	m_levelsProvided = 0;
+	m_mipsPending = false;
+}
+
+int g_texturesPendingMips = 0;
+
+void D3DTextureObject :: SetMipsPending( bool pending )
+{
+	if (pending == m_mipsPending)
+		return;
+	m_mipsPending = pending;
+	g_texturesPendingMips += pending ? 1 : -1;
+}
+
+void D3DTextureObject :: OnLevelWritten( GLint level, bool fullImage )
+{
+	if (level == 0 && fullImage)
+		m_levelsProvided = 1;
+	else if (level >= 0 && level < 32)
+		m_levelsProvided |= (1u << level);
+	// only level 0 came from the game: the rest of the chain has to be derived from it
+	SetMipsPending( m_levelsProvided == 1 && m_pD3DBaseTexture && m_pD3DBaseTexture->GetLevelCount() > 1 );
+}
+
+void D3DTextureObject :: EnsureMipChain()
+{
+	if (!m_mipsPending)
+		return;
+	SetMipsPending( false );
+	if (!m_pD3DBaseTexture || m_pD3DBaseTexture->GetLevelCount() <= 1)
+		return;
+	HRESULT hr = D3DXFilterTexture( m_pD3DBaseTexture, nullptr, 0, D3DX_DEFAULT );
+	if (FAILED(hr))
+		logPrintf("WARNING: EnsureMipChain: D3DXFilterTexture failed for texture %u (%i x %i, %s)\n", m_glIndex, m_width, m_height, D3DGlobal_FormatToString(m_format));
+}
+
+void D3DTextureObject :: DebugRecordUpload( bool sub, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels )
+{
+	extern int g_qglFrameCount;
+	m_dbg.lastWriteFrame = g_qglFrameCount;
+	if (sub) {
+		++m_dbg.subImage;
+	} else {
+		++m_dbg.texImage;
+		if (level == 0) {
+			m_dbg.internalFormat = internalformat;
+			m_dbg.format = format;
+			m_dbg.type = type;
+			if (!pixels)
+				++m_dbg.nullData;
+		}
+	}
+	if (level != 0 || !pixels || type != GL_UNSIGNED_BYTE || width <= 0 || height <= 0)
+		return;
+	int comps = 0;
+	switch (format) {
+	case GL_LUMINANCE: comps = 1; break;
+	case GL_LUMINANCE_ALPHA: comps = 2; break;
+	case GL_RGB: case GL_BGR_EXT: comps = 3; break;
+	case GL_RGBA: case GL_BGRA_EXT: comps = 4; break;
+	default: return;
+	}
+	// sample up to ~4096 pixels of the source data
+	const GLubyte *src = (const GLubyte*)pixels;
+	const size_t numPixels = (size_t)width * (size_t)height;
+	const size_t step = numPixels > 4096 ? numPixels / 4096 : 1;
+	unsigned long long sum[4] = { 0, 0, 0, 0 };
+	size_t n = 0;
+	for (size_t i = 0; i < numPixels; i += step, ++n) {
+		const GLubyte *px = src + i * comps;
+		for (int c = 0; c < comps; ++c)
+			sum[c] += px[c];
+	}
+	unsigned *dst = sub ? m_dbg.subAvg : m_dbg.avg;
+	for (int c = 0; c < 4; ++c)
+		dst[c] = (c < comps && n) ? (unsigned)(sum[c] / n) : 0;
+	if (sub) m_dbg.subAvgValid = comps; else m_dbg.avgValid = comps;
 }
 
 D3DTextureObject :: ~D3DTextureObject()
@@ -78,7 +157,10 @@ void D3DTextureObject :: FreeD3DTexture()
 		}
 		m_pD3DTexture->Release();
 		m_pD3DTexture = nullptr;
+		D3DCache_InvalidateTextures();
 	}
+	m_levelsProvided = 0;
+	SetMipsPending( false );
 }
 
 HRESULT D3DTextureObject :: CreateD3DTexture( GLenum target, GLsizei width, GLsizei height, GLsizei depth, GLboolean border, D3DFORMAT format, GLboolean mipmaps )
@@ -111,6 +193,16 @@ HRESULT D3DTextureObject :: CreateD3DTexture( GLenum target, GLsizei width, GLsi
 
 	if (m_autogenMipmaps)
 		mipmaps = GL_TRUE;
+
+	// In Remix mode, always create textures with full mip chain upfront.
+	// This prevents RecreateD3DTexture from having to destroy and recreate the
+	// D3D texture pointer when mipmap levels arrive later. Remix tracks textures
+	// by their D3D pointer, so pointer changes cause corrupted previews and
+	// lost texture tag associations.
+	if (D3DGlobal.settings.remixProfile) {
+		mipmaps = GL_TRUE;
+		m_mipmaps = GL_TRUE;
+	}
 
 	HRESULT hr;
 		
@@ -213,6 +305,7 @@ HRESULT D3DTextureObject :: RecreateD3DTexture( GLboolean mipmaps )
 		if (m_pD3DTexture) m_pD3DTexture->SetPriority( m_priority );
 	}
 
+	D3DCache_InvalidateTextures();
 
 	m_mipmaps = mipmaps;
 	return hr;
@@ -220,6 +313,12 @@ HRESULT D3DTextureObject :: RecreateD3DTexture( GLboolean mipmaps )
 
 HRESULT D3DTextureObject :: FillTextureLevel( GLint cubeface, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid *pixels )
 {
+	if (!m_pD3DBaseTexture) {
+		logPrintf("WARNING: FillTextureLevel called with NULL D3D texture (target=0x%x, level=%d, intfmt=0x%x, %dx%d)\n", m_target, level, internalformat, width, height);
+		return E_FAIL;
+	}
+	DebugRecordUpload( false, level, internalformat, width, height, format, type, pixels );
+	OnLevelWritten( level, true );
 	switch (internalformat) {
 	case GL_INTENSITY:
 	case GL_INTENSITY8:
@@ -326,6 +425,12 @@ HRESULT D3DTextureObject :: FillTextureLevel( GLint cubeface, GLint level, GLint
 
 HRESULT D3DTextureObject :: FillTextureSubLevel( GLint cubeface, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid *pixels )
 {
+	if (!m_pD3DBaseTexture) {
+		logPrintf("WARNING: FillTextureSubLevel called with NULL D3D texture\n");
+		return E_FAIL;
+	}
+	DebugRecordUpload( true, level, 0, width, height, format, type, pixels );
+	OnLevelWritten( level, false );
 	HRESULT hr;
 	GLubyte *dstdata;
 	GLint pitch;
@@ -404,6 +509,12 @@ HRESULT D3DTextureObject :: FillTextureSubLevel( GLint cubeface, GLint level, GL
 
 HRESULT D3DTextureObject :: CopyTextureSubLevel( GLint cubeface, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height )
 {
+	if (!m_pD3DBaseTexture) {
+		logPrintf("WARNING: CopyTextureSubLevel called with NULL D3D texture\n");
+		return E_FAIL;
+	}
+	{ extern int g_qglFrameCount; ++m_dbg.copy; m_dbg.lastWriteFrame = g_qglFrameCount; }
+	OnLevelWritten( level, false );
 	HRESULT hr;
 	LPDIRECT3DSURFACE9 lpRenderTarget( nullptr );
 
@@ -491,14 +602,44 @@ HRESULT D3DTextureObject :: CopyTextureSubLevel( GLint cubeface, GLint level, GL
 	D3DLOCKED_RECT dstlockrect;
 
 	y = D3DGlobal.hCurrentMode.Height - (height + y);
-	srcrect.left = x;
-	srcrect.right = x + width;
-	srcrect.top = y;
-	srcrect.bottom = y + height;
-	dstrect.left = xoffset;
-	dstrect.right = xoffset + width;
-	dstrect.top = yoffset;
-	dstrect.bottom = yoffset + height;
+
+	// Clamp source rectangle to render target bounds
+	int srcTop = y;
+	int srcBottom = y + height;
+	int dstYOffset = yoffset;
+	if (srcTop < 0) {
+		dstYOffset += (-srcTop);
+		srcTop = 0;
+	}
+	if (srcBottom > (int)D3DGlobal.hCurrentMode.Height) {
+		srcBottom = (int)D3DGlobal.hCurrentMode.Height;
+	}
+	int srcLeft = x;
+	int srcRight = x + width;
+	int dstXOffset = xoffset;
+	if (srcLeft < 0) {
+		dstXOffset += (-srcLeft);
+		srcLeft = 0;
+	}
+	if (srcRight > (int)D3DGlobal.hCurrentMode.Width) {
+		srcRight = (int)D3DGlobal.hCurrentMode.Width;
+	}
+	int clampedWidth = srcRight - srcLeft;
+	int clampedHeight = srcBottom - srcTop;
+	if (clampedWidth <= 0 || clampedHeight <= 0) {
+		if (lpRenderTarget != D3DGlobal.pSystemMemFB)
+			lpRenderTarget->Release();
+		return S_OK;
+	}
+
+	srcrect.left = srcLeft;
+	srcrect.right = srcRight;
+	srcrect.top = srcTop;
+	srcrect.bottom = srcBottom;
+	dstrect.left = dstXOffset;
+	dstrect.right = dstXOffset + clampedWidth;
+	dstrect.top = dstYOffset;
+	dstrect.bottom = dstYOffset + clampedHeight;
 
 	hr = D3DGlobal.pSystemMemRT->LockRect( &srclockrect, &srcrect, D3DLOCK_NOSYSLOCK|D3DLOCK_READONLY );
 	if (FAILED(hr)) {
@@ -510,19 +651,21 @@ HRESULT D3DTextureObject :: CopyTextureSubLevel( GLint cubeface, GLint level, GL
 	}
 
 	if (m_target == GL_TEXTURE_CUBE_MAP_ARB) {
-		hr = m_pD3DCubeTexture->LockRect( (D3DCUBEMAP_FACES)cubeface, level, &dstlockrect, &dstrect, D3DLOCK_DISCARD );
+		hr = m_pD3DCubeTexture->LockRect( (D3DCUBEMAP_FACES)cubeface, level, &dstlockrect, &dstrect, 0 );
 		if (FAILED(hr)) {
 			D3DGlobal.lastError = hr;
 			logPrintf("WARNING: CopyTextureSubLevel: LockRect #2 failed with error '%s'\n", DXGetErrorString9(hr));
+			D3DGlobal.pSystemMemRT->UnlockRect();
 			if (lpRenderTarget != D3DGlobal.pSystemMemFB)
 				lpRenderTarget->Release();
 			return hr;
 		}
 	} else {
-		hr = m_pD3DTexture->LockRect( level, &dstlockrect, &dstrect, D3DLOCK_DISCARD );
+		hr = m_pD3DTexture->LockRect( level, &dstlockrect, &dstrect, 0 );
 		if (FAILED(hr)) {
 			D3DGlobal.lastError = hr;
 			logPrintf("WARNING: CopyTextureSubLevel: LockRect #2 failed with error '%s'\n", DXGetErrorString9(hr));
+			D3DGlobal.pSystemMemRT->UnlockRect();
 			if (lpRenderTarget != D3DGlobal.pSystemMemFB)
 				lpRenderTarget->Release();
 			return hr;
@@ -530,8 +673,8 @@ HRESULT D3DTextureObject :: CopyTextureSubLevel( GLint cubeface, GLint level, GL
 	}
 
 	//copy pixels flipping vertical
-	for (int i = 0; i < height; ++i) {
-		memcpy( (byte*)dstlockrect.pBits + i*dstlockrect.Pitch, (byte*)srclockrect.pBits + (height-1-i)*srclockrect.Pitch, width * 4 );
+	for (int i = 0; i < clampedHeight; ++i) {
+		memcpy( (byte*)dstlockrect.pBits + i*dstlockrect.Pitch, (byte*)srclockrect.pBits + (clampedHeight-1-i)*srclockrect.Pitch, clampedWidth * 4 );
 	}
 	
 	D3DGlobal.pSystemMemRT->UnlockRect();
@@ -548,8 +691,203 @@ HRESULT D3DTextureObject :: CopyTextureSubLevel( GLint cubeface, GLint level, GL
 	return hr;
 }
 
-HRESULT D3DTextureObject :: FillCompressedTextureLevel( GLint cubeface, GLint level, GLint /*internalformat*/, GLsizei /*width*/, GLsizei /*height*/, GLsizei /*depth*/, GLsizei imageSize, const GLvoid *pixels )
+// ---------------------------------------------------------------------------
+// Software DXT1 decompression: decode one 4x4 block (8 bytes) to ARGB pixels.
+// opaqueAlpha = true  → GL_COMPRESSED_RGB_S3TC_DXT1_EXT  (code 3 = opaque black)
+// opaqueAlpha = false → GL_COMPRESSED_RGBA_S3TC_DXT1_EXT (code 3 = transparent black)
+// ---------------------------------------------------------------------------
+static void DecodeDXT1Block(const GLubyte* block, DWORD* outPixels, int outPitch, int validW, int validH, bool opaqueAlpha)
 {
+	WORD c0 = block[0] | (block[1] << 8);
+	WORD c1 = block[2] | (block[3] << 8);
+
+	BYTE r0 = (BYTE)(((c0 >> 11) & 0x1F) * 255 / 31);
+	BYTE g0 = (BYTE)(((c0 >> 5)  & 0x3F) * 255 / 63);
+	BYTE b0 = (BYTE)((c0 & 0x1F) * 255 / 31);
+
+	BYTE r1 = (BYTE)(((c1 >> 11) & 0x1F) * 255 / 31);
+	BYTE g1 = (BYTE)(((c1 >> 5)  & 0x3F) * 255 / 63);
+	BYTE b1 = (BYTE)((c1 & 0x1F) * 255 / 31);
+
+	DWORD colors[4];
+	colors[0] = 0xFF000000 | ((DWORD)r0 << 16) | ((DWORD)g0 << 8) | b0;
+	colors[1] = 0xFF000000 | ((DWORD)r1 << 16) | ((DWORD)g1 << 8) | b1;
+
+	if (c0 > c1) {
+		colors[2] = 0xFF000000
+			| ((DWORD)((2 * r0 + r1 + 1) / 3) << 16)
+			| ((DWORD)((2 * g0 + g1 + 1) / 3) << 8)
+			| (DWORD)((2 * b0 + b1 + 1) / 3);
+		colors[3] = 0xFF000000
+			| ((DWORD)((r0 + 2 * r1 + 1) / 3) << 16)
+			| ((DWORD)((g0 + 2 * g1 + 1) / 3) << 8)
+			| (DWORD)((b0 + 2 * b1 + 1) / 3);
+	} else {
+		colors[2] = 0xFF000000
+			| ((DWORD)((r0 + r1) / 2) << 16)
+			| ((DWORD)((g0 + g1) / 2) << 8)
+			| (DWORD)((b0 + b1) / 2);
+		colors[3] = opaqueAlpha ? 0xFF000000 : 0x00000000;
+	}
+
+	DWORD lookup = block[4] | (block[5] << 8) | (block[6] << 16) | (block[7] << 24);
+	for (int y = 0; y < validH; y++) {
+		for (int x = 0; x < validW; x++) {
+			int idx = (lookup >> ((y * 4 + x) * 2)) & 0x3;
+			outPixels[y * outPitch + x] = colors[idx];
+		}
+	}
+}
+
+static void DecompressDXT1(const GLubyte* src, GLubyte* dst, int width, int height, int dstPitchBytes, bool opaqueAlpha)
+{
+	int blocksX = (width + 3) / 4;
+	int blocksY = (height + 3) / 4;
+	int dstPitch = dstPitchBytes / 4;
+	DWORD* dstPixels = (DWORD*)dst;
+
+	for (int by = 0; by < blocksY; by++) {
+		for (int bx = 0; bx < blocksX; bx++) {
+			const GLubyte* block = src + (by * blocksX + bx) * 8;
+			int vw = width - bx * 4; if (vw > 4) vw = 4;
+			int vh = height - by * 4; if (vh > 4) vh = 4;
+			DecodeDXT1Block(block, dstPixels + by * 4 * dstPitch + bx * 4, dstPitch, vw, vh, opaqueAlpha);
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Decode the color portion of a DXT3/DXT5 block (last 8 bytes of 16-byte block).
+// Always 4-color interpolated mode. Writes RGB only, preserving alpha already set.
+// ---------------------------------------------------------------------------
+static void DecodeColorBlock(const GLubyte* block, DWORD* outPixels, int outPitch, int validW, int validH)
+{
+	WORD c0 = block[0] | (block[1] << 8);
+	WORD c1 = block[2] | (block[3] << 8);
+
+	BYTE r0 = (BYTE)(((c0 >> 11) & 0x1F) * 255 / 31);
+	BYTE g0 = (BYTE)(((c0 >> 5)  & 0x3F) * 255 / 63);
+	BYTE b0 = (BYTE)((c0 & 0x1F) * 255 / 31);
+
+	BYTE r1 = (BYTE)(((c1 >> 11) & 0x1F) * 255 / 31);
+	BYTE g1 = (BYTE)(((c1 >> 5)  & 0x3F) * 255 / 63);
+	BYTE b1 = (BYTE)((c1 & 0x1F) * 255 / 31);
+
+	DWORD colors[4];
+	colors[0] = ((DWORD)r0 << 16) | ((DWORD)g0 << 8) | b0;
+	colors[1] = ((DWORD)r1 << 16) | ((DWORD)g1 << 8) | b1;
+	colors[2] = ((DWORD)((2 * r0 + r1 + 1) / 3) << 16)
+		| ((DWORD)((2 * g0 + g1 + 1) / 3) << 8)
+		| (DWORD)((2 * b0 + b1 + 1) / 3);
+	colors[3] = ((DWORD)((r0 + 2 * r1 + 1) / 3) << 16)
+		| ((DWORD)((g0 + 2 * g1 + 1) / 3) << 8)
+		| (DWORD)((b0 + 2 * b1 + 1) / 3);
+
+	DWORD lookup = block[4] | (block[5] << 8) | (block[6] << 16) | (block[7] << 24);
+	for (int y = 0; y < validH; y++) {
+		for (int x = 0; x < validW; x++) {
+			int idx = (lookup >> ((y * 4 + x) * 2)) & 0x3;
+			outPixels[y * outPitch + x] = (outPixels[y * outPitch + x] & 0xFF000000) | colors[idx];
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Software DXT3 decompression: 16 bytes/block — explicit 4-bit alpha + color
+// ---------------------------------------------------------------------------
+static void DecompressDXT3(const GLubyte* src, GLubyte* dst, int width, int height, int dstPitchBytes)
+{
+	int blocksX = (width + 3) / 4;
+	int blocksY = (height + 3) / 4;
+	int dstPitch = dstPitchBytes / 4;
+	DWORD* dstPixels = (DWORD*)dst;
+
+	for (int by = 0; by < blocksY; by++) {
+		for (int bx = 0; bx < blocksX; bx++) {
+			const GLubyte* block = src + (by * blocksX + bx) * 16;
+			int vw = width - bx * 4; if (vw > 4) vw = 4;
+			int vh = height - by * 4; if (vh > 4) vh = 4;
+			DWORD* out = dstPixels + by * 4 * dstPitch + bx * 4;
+
+			for (int y = 0; y < vh; y++) {
+				WORD alphaRow = block[y * 2] | (block[y * 2 + 1] << 8);
+				for (int x = 0; x < vw; x++) {
+					BYTE a4 = (BYTE)((alphaRow >> (x * 4)) & 0xF);
+					BYTE a8 = (BYTE)(a4 | (a4 << 4));
+					out[y * dstPitch + x] = (DWORD)a8 << 24;
+				}
+			}
+			DecodeColorBlock(block + 8, out, dstPitch, vw, vh);
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Software DXT5 decompression: 16 bytes/block — interpolated alpha + color
+// ---------------------------------------------------------------------------
+static void DecompressDXT5(const GLubyte* src, GLubyte* dst, int width, int height, int dstPitchBytes)
+{
+	int blocksX = (width + 3) / 4;
+	int blocksY = (height + 3) / 4;
+	int dstPitch = dstPitchBytes / 4;
+	DWORD* dstPixels = (DWORD*)dst;
+
+	for (int by = 0; by < blocksY; by++) {
+		for (int bx = 0; bx < blocksX; bx++) {
+			const GLubyte* block = src + (by * blocksX + bx) * 16;
+			int vw = width - bx * 4; if (vw > 4) vw = 4;
+			int vh = height - by * 4; if (vh > 4) vh = 4;
+			DWORD* out = dstPixels + by * 4 * dstPitch + bx * 4;
+
+			BYTE alpha0 = block[0];
+			BYTE alpha1 = block[1];
+
+			BYTE alphaTable[8];
+			alphaTable[0] = alpha0;
+			alphaTable[1] = alpha1;
+			if (alpha0 > alpha1) {
+				alphaTable[2] = (BYTE)((6 * alpha0 + 1 * alpha1 + 3) / 7);
+				alphaTable[3] = (BYTE)((5 * alpha0 + 2 * alpha1 + 3) / 7);
+				alphaTable[4] = (BYTE)((4 * alpha0 + 3 * alpha1 + 3) / 7);
+				alphaTable[5] = (BYTE)((3 * alpha0 + 4 * alpha1 + 3) / 7);
+				alphaTable[6] = (BYTE)((2 * alpha0 + 5 * alpha1 + 3) / 7);
+				alphaTable[7] = (BYTE)((1 * alpha0 + 6 * alpha1 + 3) / 7);
+			} else {
+				alphaTable[2] = (BYTE)((4 * alpha0 + 1 * alpha1 + 2) / 5);
+				alphaTable[3] = (BYTE)((3 * alpha0 + 2 * alpha1 + 2) / 5);
+				alphaTable[4] = (BYTE)((2 * alpha0 + 3 * alpha1 + 2) / 5);
+				alphaTable[5] = (BYTE)((1 * alpha0 + 4 * alpha1 + 2) / 5);
+				alphaTable[6] = 0;
+				alphaTable[7] = 255;
+			}
+
+			unsigned __int64 alphaBits = 0;
+			for (int i = 0; i < 6; i++)
+				alphaBits |= ((unsigned __int64)block[2 + i]) << (8 * i);
+
+			for (int y = 0; y < vh; y++) {
+				for (int x = 0; x < vw; x++) {
+					int pixelIndex = y * 4 + x;
+					int alphaIdx = (int)((alphaBits >> (pixelIndex * 3)) & 0x7);
+					out[y * dstPitch + x] = (DWORD)alphaTable[alphaIdx] << 24;
+				}
+			}
+
+			DecodeColorBlock(block + 8, out, dstPitch, vw, vh);
+		}
+	}
+}
+
+HRESULT D3DTextureObject :: FillCompressedTextureLevel( GLint cubeface, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei /*depth*/, GLsizei imageSize, const GLvoid *pixels )
+{
+	if (!m_pD3DBaseTexture) {
+		logPrintf("WARNING: FillCompressedTextureLevel called with NULL D3D texture (target=0x%x, level=%d, size=%d)\n", m_target, level, imageSize);
+		return E_FAIL;
+	}
+	DebugRecordUpload( false, level, internalformat, width, height, 0, 0, nullptr );
+	OnLevelWritten( level, true );
+	++m_dbg.compressed;
+	if (level == 0 && pixels) --m_dbg.nullData;
 	HRESULT hr;
 	GLubyte *dstdata;
 	GLint pitch;
@@ -584,7 +922,24 @@ HRESULT D3DTextureObject :: FillCompressedTextureLevel( GLint cubeface, GLint le
 		pitch2 = 0;
 	}
 
-	memcpy( dstdata, pixels, imageSize );
+	// Software decompression path: DXT → ARGB (Remix profile)
+	bool decompressDXT1 = (m_format == D3DFMT_A8R8G8B8) &&
+		(internalformat == GL_COMPRESSED_RGB_S3TC_DXT1_EXT || internalformat == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT);
+	bool decompressDXT3 = (m_format == D3DFMT_A8R8G8B8) &&
+		(internalformat == GL_COMPRESSED_RGBA_S3TC_DXT3_EXT);
+	bool decompressDXT5 = (m_format == D3DFMT_A8R8G8B8) &&
+		(internalformat == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT);
+	bool decompressedAny = decompressDXT1 || decompressDXT3 || decompressDXT5;
+
+	if (decompressDXT1) {
+		DecompressDXT1((const GLubyte*)pixels, dstdata, width, height, pitch, true);
+	} else if (decompressDXT3) {
+		DecompressDXT3((const GLubyte*)pixels, dstdata, width, height, pitch);
+	} else if (decompressDXT5) {
+		DecompressDXT5((const GLubyte*)pixels, dstdata, width, height, pitch);
+	} else {
+		memcpy( dstdata, pixels, imageSize );
+	}
 
 	if (m_target == GL_TEXTURE_3D_EXT) {
 		hr = m_pD3DVolumeTexture->UnlockBox( level );
@@ -594,11 +949,37 @@ HRESULT D3DTextureObject :: FillCompressedTextureLevel( GLint cubeface, GLint le
 		hr = m_pD3DTexture->UnlockRect( level );
 	}
 
+	// After decompressing DXT level 0 into ARGB, generate all mip levels.
+	// Remix creates textures with full mip chains but the game may only upload
+	// level 0. Uninitialized mip levels are black/transparent, causing distant
+	// geometry to vanish (Remix may ignore MIPFILTER=NONE sampler overrides).
+	if (decompressedAny && level == 0 && m_mipmaps && m_pD3DBaseTexture) {
+		HRESULT mipHr = D3DXFilterTexture(m_pD3DBaseTexture, NULL, 0, D3DX_DEFAULT);
+		if (FAILED(mipHr)) {
+			if (m_pD3DTexture) {
+				DWORD numLevels = m_pD3DTexture->GetLevelCount();
+				for (DWORD lv = 1; lv < numLevels; lv++) {
+					LPDIRECT3DSURFACE9 srcSurf = nullptr, dstSurf = nullptr;
+					if (SUCCEEDED(m_pD3DTexture->GetSurfaceLevel(lv - 1, &srcSurf)) &&
+						SUCCEEDED(m_pD3DTexture->GetSurfaceLevel(lv, &dstSurf))) {
+						D3DXLoadSurfaceFromSurface(dstSurf, NULL, NULL, srcSurf, NULL, NULL, D3DX_FILTER_BOX, 0);
+					}
+					if (srcSurf) srcSurf->Release();
+					if (dstSurf) dstSurf->Release();
+				}
+			}
+		}
+	}
+
 	return hr;
 }
 
 HRESULT D3DTextureObject :: GetTexImage( GLint cubeface, GLint level, GLenum format, GLenum type, GLvoid *pixels )
 {
+	if (!m_pD3DBaseTexture) {
+		logPrintf("WARNING: GetTexImage called with NULL D3D texture\n");
+		return E_FAIL;
+	}
 	HRESULT hr;
 	GLubyte *srcdata;
 	GLint pitch;
@@ -720,7 +1101,7 @@ HRESULT D3DTextureObject :: DumpTexture()
 
 void D3DTextureObject :: CheckMipmapAutogen()
 {
-	if (m_autogenMipmaps)
+	if (m_autogenMipmaps && m_pD3DBaseTexture)
 		m_pD3DBaseTexture->GenerateMipSubLevels();
 }
 
@@ -779,6 +1160,8 @@ void D3DTextureObject :: SetMinFilter( GLenum mode )
 
 static void D3DTex_LoadImage(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const GLvoid *pixels)
 {
+	tracePrintf("glTexImage(target=0x%x, level=%d, intfmt=0x%x, %dx%dx%d, border=%d, fmt=0x%x, type=0x%x, pixels=%p)\n",
+		target, level, internalformat, width, height, depth, border, format, type, pixels);
 	int targetIndex = UTIL_GLTextureTargettoInternalIndex( target );
 	if (targetIndex < 0 || targetIndex >= D3D_TEXTARGET_MAX) {
 		D3DGlobal.lastError = E_INVALIDARG;
@@ -856,7 +1239,9 @@ static void D3DTex_LoadImage(GLenum target, GLint level, GLint internalformat, G
 			D3DGlobal.lastError = hr;
 			return;
 		}
-		if (pixels) pTexture->CheckMipmapAutogen();
+		if (pixels) {
+			pTexture->CheckMipmapAutogen();
+		}
 	}
 	else if ( level == 1 )
 	{
@@ -918,7 +1303,9 @@ static void D3DTex_LoadCompressedImage(GLenum target, GLint level, GLint interna
 		logPrintf("WARNING: S3TC texture compression is not supported\n");
 		return;
 	}
-	if ((width % 4) || (height % 4)) {
+	// Only enforce 4x4 alignment on the base level (level 0).
+	// Sub-4x4 mipmap levels (e.g. 2x2, 1x1) are valid for DXT and occupy one block.
+	if (level == 0 && ((width % 4) || (height % 4))) {
 		D3DGlobal.lastError = E_INVALID_OPERATION;
 		return;
 	}
@@ -942,13 +1329,15 @@ static void D3DTex_LoadCompressedImage(GLenum target, GLint level, GLint interna
 		switch (internalformat) {
 		case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
 		case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
-			d3dFormat = D3DFMT_DXT1;
+			// Remix profile: decompress DXT1 to ARGB at upload time to avoid
+			// compressed format sampling issues with Remix proxy textures
+			d3dFormat = D3DGlobal.settings.remixProfile ? D3DFMT_A8R8G8B8 : D3DFMT_DXT1;
 			break;
 		case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
-			d3dFormat = D3DFMT_DXT3;
+			d3dFormat = D3DGlobal.settings.remixProfile ? D3DFMT_A8R8G8B8 : D3DFMT_DXT3;
 			break;
 		case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
-			d3dFormat = D3DFMT_DXT5;
+			d3dFormat = D3DGlobal.settings.remixProfile ? D3DFMT_A8R8G8B8 : D3DFMT_DXT5;
 			break;
 		default:
 			logPrintf("WARNING: Compressed texture internal format 0x%x is not supported\n", internalformat);
@@ -971,7 +1360,9 @@ static void D3DTex_LoadCompressedImage(GLenum target, GLint level, GLint interna
 			D3DGlobal.lastError = hr;
 			return;
 		}
-		if (pixels) pTexture->CheckMipmapAutogen();
+		if (pixels) {
+			pTexture->CheckMipmapAutogen();
+		}
 	}
 	else if ( level == 1 )
 	{
@@ -1020,6 +1411,8 @@ static void D3DTex_CopySubImage( GLenum target, GLint level, GLint xoffset, GLin
 		D3DGlobal.skipCopyImage--;
 		return;
 	}
+	extern int g_qglFramebufferCopies;
+	++g_qglFramebufferCopies;
 
 	int targetIndex = UTIL_GLTextureTargettoInternalIndex( target );
 	if (targetIndex < 0 || targetIndex >= D3D_TEXTARGET_MAX) {
@@ -1047,12 +1440,14 @@ static void D3DTex_CopySubImage( GLenum target, GLint level, GLint xoffset, GLin
 //=========================================
 OPENGL_API void WINAPI glDeleteTextures( GLsizei n, const GLuint *textures )
 {
+	tracePrintf("glDeleteTextures(n=%d)\n", n);
 	assert(D3DGlobal.pObjectBuffer != nullptr);
 	HRESULT hr = D3DGlobal.pObjectBuffer->DeleteObjects( D3D_OBJECT_TYPE_TEXTURE, n, textures );
 	if (FAILED(hr)) D3DGlobal.lastError = hr;
 }
 OPENGL_API void WINAPI glGenTextures( GLsizei n, GLuint *textures )
 {
+	tracePrintf("glGenTextures(n=%d)\n", n);
 	assert(D3DGlobal.pObjectBuffer != nullptr);
 	HRESULT hr = D3DGlobal.pObjectBuffer->GenObjects( D3D_OBJECT_TYPE_TEXTURE, n, textures );
 	if (FAILED(hr)) D3DGlobal.lastError = hr;
@@ -1102,6 +1497,12 @@ OPENGL_API void WINAPI glPrioritizeTextures( GLsizei n, const GLuint *textures, 
 }
 OPENGL_API void WINAPI glBindTexture( GLenum target, GLuint texture )
 {
+	tracePrintf("glBindTexture(target=0x%x, texture=%u)\n", target, texture);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_BIND_TEXTURE; e.bind.target = target; e.bind.id = texture;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	int targetIndex = UTIL_GLTextureTargettoInternalIndex( target );
 	if (targetIndex < 0 || targetIndex >= D3D_TEXTARGET_MAX) {
 		D3DGlobal.lastError = E_INVALIDARG;
@@ -1191,14 +1592,65 @@ OPENGL_API void WINAPI glCompressedTexSubImage3D( GLenum target, GLint level, GL
 	D3DTex_LoadCompressedSubImage( target, level, xoffset, yoffset, zoffset, width, height, depth, format, imageSize, pixels );
 }
 
-OPENGL_API void WINAPI glCopyTexImage1D( GLenum target, GLint level, GLenum /*internalFormat*/, GLint x, GLint y, GLsizei width, GLint /*border*/ )
+OPENGL_API void WINAPI glCopyTexImage1D( GLenum target, GLint level, GLenum internalFormat, GLint x, GLint y, GLsizei width, GLint border )
 {
-	//FIXME: format conversion! border!!
+	// glCopyTexImage1D defines the texture image, so create the D3D texture first
+	int targetIndex = UTIL_GLTextureTargettoInternalIndex( target );
+	if (targetIndex < 0 || targetIndex >= D3D_TEXTARGET_MAX) {
+		D3DGlobal.lastError = E_INVALIDARG;
+		return;
+	}
+	int currentTMU = D3DState.TextureState.currentTMU;
+	D3DTextureObject *pTexture = D3DState.TextureState.currentTexture[currentTMU][targetIndex];
+	if (!pTexture) {
+		D3DGlobal.lastError = E_INVALIDARG;
+		return;
+	}
+	if (level == 0 && !pTexture->GetD3DTexture()) {
+		D3DFORMAT d3dFormat;
+		switch (internalFormat) {
+		case 3: case GL_RGB: case GL_RGB8:
+			d3dFormat = D3DFMT_X8R8G8B8; break;
+		default:
+			d3dFormat = D3DFMT_A8R8G8B8; break;
+		}
+		pTexture->FreeD3DTexture();
+		HRESULT hr = pTexture->CreateD3DTexture( target, width, 1, 1, !!border, d3dFormat, false );
+		if (FAILED(hr)) { D3DGlobal.lastError = hr; return; }
+	}
 	D3DTex_CopySubImage( target, level, 0, 0, x, y, width, 1 );
 }
-OPENGL_API void WINAPI glCopyTexImage2D( GLenum target, GLint level, GLenum /*internalFormat*/, GLint x, GLint y, GLsizei width, GLsizei height, GLint /*border*/ )
+OPENGL_API void WINAPI glCopyTexImage2D( GLenum target, GLint level, GLenum internalFormat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border )
 {
-	//FIXME: format conversion! border!!
+	// glCopyTexImage2D defines the texture image, so create the D3D texture first
+	int targetIndex = UTIL_GLTextureTargettoInternalIndex( target );
+	if (targetIndex < 0 || targetIndex >= D3D_TEXTARGET_MAX) {
+		D3DGlobal.lastError = E_INVALIDARG;
+		return;
+	}
+	int currentTMU = D3DState.TextureState.currentTMU;
+	D3DTextureObject *pTexture = D3DState.TextureState.currentTexture[currentTMU][targetIndex];
+	if (!pTexture) {
+		D3DGlobal.lastError = E_INVALIDARG;
+		return;
+	}
+	if (level == 0) {
+		D3DFORMAT d3dFormat;
+		switch (internalFormat) {
+		case 1: case GL_LUMINANCE: case GL_LUMINANCE8:
+			d3dFormat = D3DFMT_L8; break;
+		case 2: case GL_LUMINANCE_ALPHA: case GL_LUMINANCE8_ALPHA8:
+			d3dFormat = D3DFMT_A8L8; break;
+		case 3: case GL_RGB: case GL_RGB8:
+			d3dFormat = D3DFMT_X8R8G8B8; break;
+		case 4: case GL_RGBA: case GL_RGBA8:
+		default:
+			d3dFormat = D3DFMT_A8R8G8B8; break;
+		}
+		pTexture->FreeD3DTexture();
+		HRESULT hr = pTexture->CreateD3DTexture( target, width, height, 1, !!border, d3dFormat, false );
+		if (FAILED(hr)) { D3DGlobal.lastError = hr; return; }
+	}
 	D3DTex_CopySubImage( target, level, 0, 0, x, y, width, height );
 }
 OPENGL_API void WINAPI glCopyTexImage3D( GLenum /*target*/, GLint /*level*/, GLenum /*internalFormat*/, GLint /*x*/, GLint /*y*/, GLint /*z*/, GLsizei /*width*/, GLsizei /*height*/, GLsizei /*depth*/, GLint /*border*/ )
@@ -1211,6 +1663,7 @@ OPENGL_API void WINAPI glCopyTexSubImage1D( GLenum target, GLint level, GLint xo
 }
 OPENGL_API void WINAPI glCopyTexSubImage2D( GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height )
 {
+	tracePrintf("glCopyTexSubImage2D(0x%x, %d, %d, %d, %d, %d, %d, %d)\n", target, level, xoffset, yoffset, x, y, width, height);
 	D3DTex_CopySubImage( target, level, xoffset, yoffset, x, y, width, height );
 }
 OPENGL_API void WINAPI glCopyTexSubImage3D( GLenum /*target*/, GLint /*level*/, GLint /*xoffset*/, GLint /*yoffset*/, GLint /*zoffset*/, GLint /*x*/, GLint /*y*/, GLint /*z*/, GLsizei /*width*/, GLsizei /*height*/, GLsizei /*depth*/ )
@@ -1320,10 +1773,20 @@ OPENGL_API void WINAPI glTexParameterfv( GLenum target, GLenum pname, const GLfl
 
 OPENGL_API void WINAPI glTexParameterf( GLenum target, GLenum pname, GLfloat param )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEX_PARAMETERF; e.e[0] = target; e.e[1] = pname; e.f[2] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	glTexParameterfv( target, pname, &param );
 }
 OPENGL_API void WINAPI glTexParameteri( GLenum target, GLenum pname, GLint param )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEX_PARAMETERI; e.e[0] = target; e.e[1] = pname; e.i[2] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	GLfloat fparam = (GLfloat)param;
 	glTexParameterfv( target, pname, &fparam );
 }
@@ -1657,6 +2120,11 @@ OPENGL_API void WINAPI glTexEnvfv( GLenum target, GLenum pname, const GLfloat *p
 
 OPENGL_API void WINAPI glTexEnvf( GLenum target, GLenum pname, GLfloat param )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEX_ENVF; e.e[0] = target; e.e[1] = pname; e.f[2] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	glTexEnvfv( target, pname, &param );
 }
 
@@ -1686,6 +2154,12 @@ OPENGL_API void WINAPI glTexEnviv( GLenum target, GLenum pname, const GLint *par
 
 OPENGL_API void WINAPI glTexEnvi( GLenum target, GLenum pname, GLint param )
 {
+	tracePrintf("glTexEnvi(target=0x%x, pname=0x%x, param=0x%x)\n", target, pname, param);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEX_ENVI; e.e[0] = target; e.e[1] = pname; e.i[2] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	glTexEnviv( target, pname, &param );
 }
 
@@ -1845,6 +2319,12 @@ OPENGL_API void WINAPI glGetTexLevelParameteriv( GLenum target, GLint level, GLe
 
 OPENGL_API void WINAPI glActiveTexture( GLenum texture )
 {
+	tracePrintf("glActiveTexture(0x%x) -> TMU %d\n", texture, texture - GL_TEXTURE0_ARB);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_ACTIVE_TEXTURE; e.e[0] = texture;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	int stageIndex = texture - GL_TEXTURE0_ARB;
 	if (stageIndex < 0 || stageIndex >= D3DGlobal.maxActiveTMU) {
 		logPrintf("WARNING: glActiveTexture - bad stage %i\n", stageIndex);
@@ -1857,6 +2337,7 @@ OPENGL_API void WINAPI glActiveTexture( GLenum texture )
 }
 OPENGL_API void WINAPI glClientActiveTexture( GLenum texture )
 {
+	tracePrintf("glClientActiveTexture(0x%x) -> TMU %d\n", texture, texture - GL_TEXTURE0_ARB);
 	int stageIndex = texture - GL_TEXTURE0_ARB;
 	if (stageIndex < 0 || stageIndex >= D3DGlobal.maxActiveTMU) {
 		logPrintf("WARNING: glClientActiveTexture - bad stage %i\n", stageIndex);

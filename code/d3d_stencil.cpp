@@ -22,6 +22,7 @@
 #include "d3d_global.hpp"
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // Stencil buffer functions
@@ -33,6 +34,12 @@
 
 OPENGL_API void WINAPI glStencilMask( GLuint mask )
 {
+	tracePrintf("glStencilMask(0x%x)\n", mask);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_STENCIL_MASK; e.ui[0] = mask;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	if (D3DState.StencilBufferState.stencilWriteMask != mask) {
 		D3DState.StencilBufferState.stencilWriteMask = mask;
 		D3DState_SetRenderState( D3DRS_STENCILWRITEMASK, mask );
@@ -41,6 +48,12 @@ OPENGL_API void WINAPI glStencilMask( GLuint mask )
 
 OPENGL_API void WINAPI glStencilFunc( GLenum func, GLint ref, GLuint mask )
 {
+	tracePrintf("glStencilFunc(0x%x, %d, 0x%x)\n", func, ref, mask);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_STENCIL_FUNC; e.e[0] = func; e.i[1] = ref; e.ui[2] = mask;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	DWORD dfunc = UTIL_GLtoD3DCmpFunc(func);
 	if (!D3DState.EnableState.twoSideStencilEnabled || D3DState.StencilBufferState.activeStencilFace == GL_CW) {
 		if (dfunc != D3DState.StencilBufferState.stencilTestFunc) {
@@ -67,6 +80,12 @@ OPENGL_API void WINAPI glStencilFunc( GLenum func, GLint ref, GLuint mask )
 
 OPENGL_API void WINAPI glStencilOp( GLenum fail, GLenum zfail, GLenum zpass )
 {
+	tracePrintf("glStencilOp(0x%x, 0x%x, 0x%x)\n", fail, zfail, zpass);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_STENCIL_OP; e.e[0] = fail; e.e[1] = zfail; e.e[2] = zpass;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	DWORD dfunc;
 	if (!D3DState.EnableState.twoSideStencilEnabled || D3DState.StencilBufferState.activeStencilFace == GL_CW) {
 		dfunc = UTIL_GLtoD3DStencilFunc(fail);

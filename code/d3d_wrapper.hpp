@@ -33,7 +33,8 @@
 
 #include <d3d9.h>
 #include <d3dx9.h>
-#include <dxerr9.h>
+#include <DxErr.h>
+#define DXGetErrorString9 DXGetErrorString
 
 #define NO_GL_PROTOTYPES
 #include "gl_headers/gl.h"
@@ -72,5 +73,22 @@
 
 
 extern void logPrintf( const char *fmt, ... );
+extern void logEnable();
+extern bool g_bLogEnabled;
+
+// Debug trace logging - controlled by registry key "TraceLog" in Settings
+// Set HKCU\SOFTWARE\Crystice Softworks\QindieGL\Settings\TraceLog = 1 to enable
+extern bool g_bTraceLog;
+extern void tracePrintfImpl( const char *fmt, ... );
+// test the flag inline so a disabled trace costs no call or argument setup
+#define tracePrintf(...) do { if (g_bTraceLog) tracePrintfImpl(__VA_ARGS__); } while (0)
+
+// KOTOR patcher completion event (signaled when runtime patches are done)
+extern HANDLE g_hPatchDone;
+
+// startup timeline (QindieGL_startup.log): milestones, and main-thread samples
+// until the first SwapBuffers
+extern void StartupMark( const char *fmt, ... );
+extern void StartupFinish();
 
 #endif //QINDIEGL_D3D_WRAPPER_H

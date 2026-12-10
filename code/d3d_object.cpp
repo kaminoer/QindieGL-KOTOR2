@@ -161,6 +161,18 @@ void D3DObjectBuffer :: FreeObjectMemory( D3DObj *pObject )
 		{
 		case D3D_OBJECT_TYPE_TEXTURE:
 			//pObject->data.texture->DumpTexture();
+			// GL: deleting a bound texture reverts that binding to 0 on every unit;
+			// without this the unit keeps a dangling pointer (KOTOR2 crashed on save reload)
+			for (int i = 0; i < MAX_D3D_TMU; ++i) {
+				for (int j = 0; j < D3D_TEXTARGET_MAX; ++j) {
+					if (D3DState.TextureState.currentTexture[i][j] != pObject->data.texture)
+						continue;
+					D3DState.TextureState.currentTexture[i][j] = D3DGlobal.defaultTexture[j];
+					D3DState.TextureState.textureChanged[i][j] = TRUE;
+					D3DState.TextureState.textureStateChanged[i] = TRUE;
+					D3DState.TextureState.textureSamplerStateChanged = TRUE;
+				}
+			}
 			delete pObject->data.texture;
 			break;
 		default:

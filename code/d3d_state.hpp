@@ -31,6 +31,7 @@ typedef struct D3DState_s
 	D3DMatrixStack*		currentMatrixStack;
 	bool				modelViewMatrixModified;
 	bool				projectionMatrixModified;
+	bool				projectionIsGLConvention;
 	bool				textureMatrixModified[MAX_D3D_TMU];
 	bool*				currentMatrixModified;
 
@@ -47,6 +48,7 @@ typedef struct D3DState_s
 		DWORD			colorWriteMask;
 		GLenum			glBlendSrc;
 		GLenum			glBlendDst;
+		GLenum			logicOp;
 	} ColorBufferState;
 	struct {
 		DWORD			currentColor;
@@ -54,6 +56,10 @@ typedef struct D3DState_s
 		FLOAT			currentNormal[3];
 		FLOAT			currentTexCoord[MAX_D3D_TMU][4];
 	} CurrentState;
+	struct {
+		FLOAT			position[4];
+		BOOL			valid;
+	} RasterPosState;
 	struct {
 		DWORD			depthTestFunc;
 		DWORD			depthWriteMask;
@@ -71,6 +77,8 @@ typedef struct D3DState_s
 		DWORD			stencilTestEnabled;
 		DWORD			twoSideStencilEnabled;
 		DWORD			lightingEnabled;
+		DWORD			vertexProgramEnabled;
+		DWORD			fragmentProgramEnabled;	// tracked for diagnostics only, programs aren't executed
 		DWORD			colorMaterialEnabled;
 		DWORD			colorSumEnabled;
 		DWORD			normalizeEnabled;
@@ -94,6 +102,7 @@ typedef struct D3DState_s
 	struct {
 		DWORD			shadeMode;
 		DWORD			lightModelLocalViewer;
+		DWORD			lightModelTwoSide;
 		D3DCOLOR		lightModelAmbient;
 		DWORD			lightModified[IMPL_MAX_LIGHTS];
 		D3DLIGHTTYPE	lightType[IMPL_MAX_LIGHTS];
@@ -117,8 +126,11 @@ typedef struct D3DState_s
 		DWORD			cullMode;
 		DWORD			frontFace;
 		DWORD			fillMode;
+		DWORD			fillModeFront;
+		DWORD			fillModeBack;
 		FLOAT			depthBiasFactor;
 		FLOAT			depthBiasUnits;
+		FLOAT			lineWidth;
 	} PolygonState;
 	struct {
 		RECT 			scissorRect;
@@ -186,6 +198,9 @@ typedef struct D3DState_s
 		FLOAT			clipPlane[IMPL_MAX_CLIP_PLANES][4];
 		DWORD			clipPlaneModified[IMPL_MAX_CLIP_PLANES];
 		DWORD			clippingModified;
+		bool			viewMatrixDirty;
+		bool			haveViewMatrix;
+		D3DXMATRIX		savedViewMatrix;
 	} TransformState;
 
 	struct {
@@ -232,6 +247,7 @@ typedef struct D3DState_s
 		D3DVAInfo		normalInfo;
 		D3DVAInfo		colorInfo;
 		D3DVAInfo		color2Info;
+		D3DVAInfo		weightInfo;
 		D3DVAInfo		fogInfo;
 		D3DVAInfo		texCoordInfo[MAX_D3D_TMU];
 	} ClientVertexArrayState;
@@ -246,7 +262,7 @@ inline void D3DState_SetRenderState( D3DRENDERSTATETYPE state, DWORD value )
 		D3DGlobal.lastError = E_FAIL;
 		return;
 	}
-	HRESULT hr = D3DGlobal.pDevice->SetRenderState(state, value);
+	HRESULT hr = D3DCache_SetRenderState(state, value);
 	if (FAILED(hr)) D3DGlobal.lastError = hr;
 }
 
@@ -257,5 +273,20 @@ extern void D3DState_SetCullMode();
 extern void D3DState_SetDepthBias();
 extern void D3DState_AssureBeginScene();
 extern void D3DState_Check();
+extern const D3DXMATRIX& D3DState_GetAppliedWorld();
+extern void D3DState_DumpStages();	// F9 dump helper
+
+// 2D draws whose texcoords stay inside [0,1] sample with CLAMP for the draw.
+// KOTOR leaves its GUI textures at GL_REPEAT; with GUI pieces on fractional pixel
+// edges and mipmapped minification, the last column of every 9-slice piece filtered
+// in texels from the opposite edge (faint lines inside both ends of buttons).
+struct D3DGuiClamp {
+	bool	active;
+	DWORD	savedU;
+	DWORD	savedV;
+};
+extern int D3DState_GuiClampTMU();	// GL unit to check, or -1 when the draw doesn't qualify
+extern void D3DState_BeginGuiClamp( D3DGuiClamp &gc, bool texcoordsInUnitRange );
+extern void D3DState_EndGuiClamp( const D3DGuiClamp &gc );
 
 #endif //QINDIEGL_D3D_STATE_H

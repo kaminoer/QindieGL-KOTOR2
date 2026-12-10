@@ -58,6 +58,31 @@ public:
 	GLenum GetFilter( int index ) const { return m_glFilter[index]; }
 	GLboolean GetMipmapAutogen() const { return m_autogenMipmaps; }
 	D3DCOLOR GetBorderColor() const { return (m_border ? m_borderColor : 0); }
+
+	// upload history, printed by the F9 dump
+	struct DebugInfo {
+		int		texImage;		// glTexImage* / glCompressedTexImage* calls (any level)
+		int		subImage;		// glTexSubImage* calls
+		int		copy;			// glCopyTex(Sub)Image calls
+		int		compressed;		// compressed uploads
+		int		nullData;		// level-0 uploads without pixel data
+		GLint	internalFormat;
+		GLenum	format;
+		GLenum	type;
+		int		avgValid;		// level-0 source average below is valid
+		unsigned avg[4];		// average RGBA of the last level-0 source data
+		int		subAvgValid;
+		unsigned subAvg[4];		// average RGBA of the last sub-image source data
+		int		lastWriteFrame;
+	} m_dbg;
+	void DebugRecordUpload( bool sub, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels );
+
+	// Remix mode allocates the whole mip chain up front (stable texture pointers).
+	// When the game only provides level 0, the other levels are generated from it
+	// before the texture is drawn; otherwise minified draws sample empty (black) levels.
+	void OnLevelWritten( GLint level, bool fullImage );
+	void EnsureMipChain();
+	bool MipChainPending() const { return m_mipsPending; }
 	GLuint GetAnisotropy() const { return m_anisotropy; }
 	DWORD GetPriority() const { return m_priority; }
 	GLuint GetWidth() const { return m_width; }
@@ -101,6 +126,11 @@ private:
 	int						m_dstbytes;
 	D3DCOLOR				m_borderColor;
 	DWORD					m_priority;
+	DWORD					m_levelsProvided;	// mip levels the game uploaded since the last full level-0 upload
+	bool					m_mipsPending;		// level 0 changed and the lower levels need generating
+	void SetMipsPending( bool pending );
 };
+
+extern int g_texturesPendingMips;
 
 #endif //QINDIEGL_D3D_TEXTURE_H

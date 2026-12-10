@@ -23,6 +23,7 @@
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
 #include "d3d_matrix_stack.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // Texture generation
@@ -362,10 +363,20 @@ OPENGL_API void WINAPI glTexGend( GLenum coord,  GLenum pname,  GLdouble param )
 }
 OPENGL_API void WINAPI glTexGeni( GLenum coord,  GLenum pname,  GLint param )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEX_GENI; e.e[0] = coord; e.e[1] = pname; e.i[2] = param;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	SetupTexGen( D3DState.TextureState.currentTMU, coord - GL_S, pname, &param );
 }
 OPENGL_API void WINAPI glTexGenfv( GLenum coord,  GLenum pname,  const GLfloat *params )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEX_GENFV; e.e[0] = coord; e.e[1] = pname; e.f[2] = params[0]; e.f[3] = params[1]; e.f[4] = params[2]; e.f[5] = params[3];
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	SetupTexGen( D3DState.TextureState.currentTMU, coord - GL_S, pname, params );
 }
 OPENGL_API void WINAPI glTexGendv( GLenum coord,  GLenum pname,  const GLdouble *params )

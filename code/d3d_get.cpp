@@ -34,7 +34,8 @@
 
 OPENGL_API const GLubyte * WINAPI glGetString( GLenum name )
 {
-	if (!D3DGlobal.initialized)
+	// the capability probe context has strings but no device
+	if (!D3DGlobal.initialized && !D3DGlobal.probeContext)
 		return (GLubyte*)"";
 
 	switch (name)
@@ -51,8 +52,11 @@ OPENGL_API const GLubyte * WINAPI glGetString( GLenum name )
 
 OPENGL_API GLenum WINAPI glGetError()
 {
-	if (SUCCEEDED(D3DGlobal.lastError))
+	tracePrintf("glGetError() -> ");
+	if (SUCCEEDED(D3DGlobal.lastError)) {
+		tracePrintf("GL_NO_ERROR\n");
 		return GL_NO_ERROR;
+	}
 
 	GLenum oglErrorCode;
 
@@ -87,6 +91,7 @@ OPENGL_API GLenum WINAPI glGetError()
 	}
 
 	D3DGlobal.lastError = S_OK;
+	tracePrintf("0x%x\n", oglErrorCode);
 	return oglErrorCode;
 }
 
@@ -112,7 +117,7 @@ template<typename T> static void glGet( GLenum pname, T *params )
 	case GL_MAX_TEXTURE_COORDS_ARB:
 	case GL_MAX_TEXTURE_UNITS_ARB:
 	case GL_MAX_TEXTURES_SGIS:
-		if (!D3DGlobal_GetRegistryValue("GL_ARB_multitexture", "Extensions", 0))
+		if (!D3DGlobal_GetRegistryValue("GL_ARB_multitexture", "Extensions", 1))
 			params[0] = (T)1;
 		else
 			params[0] = (T)D3DGlobal.maxActiveTMU;
@@ -149,7 +154,7 @@ template<typename T> static void glGet( GLenum pname, T *params )
 		break;
 	case GL_MAX_ATTRIB_STACK_DEPTH:
 	case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH:
-		params[0] = (T)1;
+		params[0] = (T)16;
 		break;
 	case GL_MAX_CLIP_PLANES:
 		params[0] = (T)(QINDIEGL_MIN( D3DGlobal.hD3DCaps.MaxUserClipPlanes, IMPL_MAX_CLIP_PLANES ));
@@ -177,7 +182,7 @@ template<typename T> static void glGet( GLenum pname, T *params )
 	case GL_ACCUM_GREEN_BITS:
 	case GL_ACCUM_BLUE_BITS:
 	case GL_ACCUM_ALPHA_BITS:
-		params[0] = (T)0;
+		params[0] = (T)16;
 		break;
 	case GL_SAMPLE_BUFFERS_ARB:
 		params[0] = (T)(D3DGlobal.multiSamples > 0 ? 1 : 0);
@@ -513,6 +518,10 @@ template<typename T> static void glGet( GLenum pname, T *params )
 		break;
 	case GL_MAX_ELEMENTS_INDICES_EXT:
 		params[0] = (T)D3DGlobal.hD3DCaps.MaxVertexIndex;
+		break;
+
+	case GL_MAX_VERTEX_ATTRIBS_ARB:
+		params[0] = (T)16;
 		break;
 
 	default:

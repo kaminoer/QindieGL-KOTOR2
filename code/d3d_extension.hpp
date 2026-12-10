@@ -114,4 +114,38 @@ extern OPENGL_API void WINAPI glCompressedTexSubImage2D(GLenum target, GLint lev
 extern OPENGL_API void WINAPI glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const GLvoid *pixels);
 extern OPENGL_API void WINAPI glGetCompressedTexImage(GLenum target, GLint level, GLvoid *img);
 
+// VP env parameter access (from d3d_extension.cpp)
+#define MAX_VP_ENV_PARAMS 128
+extern float (*GetVPEnvParams())[4];
+extern float (*GetFPEnvParams())[4];
+
+// Output alpha of the bound fragment program, reduced to what fixed-function
+// stages can express: [alpha of texture unit texUnit] [* diffuse alpha]
+// * imm * program.env[env[i]].component(envComp[i]). Programs aren't executed,
+// so without this the stages fall back to the GL texture env alpha, which for
+// KOTOR's environment-mapped materials is the reflection mask (translucency).
+struct ARBFragmentAlpha
+{
+	int		texUnit;		// -1: none
+	bool	diffuse;
+	float	imm;
+	int		numEnv;
+	int		env[2];
+	int		envComp[2];
+};
+// nullptr when no fragment program is bound or its alpha wasn't understood
+extern const ARBFragmentAlpha* ARB_GetFragmentAlpha();
+extern bool IsVPEnvDirty();
+extern void ClearVPEnvDirty();
+extern int GetVPEnvSetCount();
+
+// VBO access (from d3d_extension.cpp)
+extern const GLubyte* VBO_GetArrayBufferPointer(const GLvoid *offset);
+extern const GLubyte* VBO_GetElementBufferPointer(const GLvoid *offset);
+extern const GLubyte* VBO_ResolveArrayPointer(const GLvoid *offset, GLuint *outVbo);
+extern const GLubyte* VBO_ResolveElementPointer(const GLvoid *offset, GLuint *outVbo);
+extern bool VBO_GetVersion(GLuint id, unsigned *version, int *lastWriteFrame);
+extern GLuint VBO_GetBoundArrayBuffer();
+extern GLuint VBO_GetBoundElementBuffer();
+
 #endif //QINDIEGL_D3D_EXTENSION_H

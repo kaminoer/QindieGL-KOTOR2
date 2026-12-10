@@ -202,7 +202,8 @@ inline int UTIL_GLTextureTargettoInternalIndex( GLenum target )
 	switch (target) {
 	case GL_TEXTURE_1D: 
 		return 0;
-	case GL_TEXTURE_2D: 
+	case GL_TEXTURE_2D:
+	case GL_TEXTURE_RECTANGLE_ARB:
 		return 1;
 	case GL_TEXTURE_3D_EXT: 
 		return 2;

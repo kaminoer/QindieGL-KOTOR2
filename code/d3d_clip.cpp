@@ -23,6 +23,7 @@
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
 #include "d3d_matrix_stack.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // User-defined clip planes
@@ -32,6 +33,11 @@
 
 OPENGL_API void WINAPI glClipPlane( GLenum plane,  const GLdouble *equation )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_CLIP_PLANE; e.e[0] = plane; e.f[1] = (float)equation[0]; e.f[2] = (float)equation[1]; e.f[3] = (float)equation[2]; e.f[4] = (float)equation[3];
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	int planeIndex = plane - GL_CLIP_PLANE0;
 	if (planeIndex < 0 || planeIndex >= IMPL_MAX_CLIP_PLANES) {
 		D3DGlobal.lastError = E_INVALIDARG;

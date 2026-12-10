@@ -23,6 +23,9 @@
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
 #include "d3d_immediate.hpp"
+#include "d3d_array.hpp"
+#include "d3d_matrix_stack.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // OpenGL Immediate Mode
@@ -34,11 +37,22 @@ D3DIMBuffer :: D3DIMBuffer( )
 	m_pBuffer = ( D3DIMBufferVertex* )UTIL_Alloc( m_maxVertexCount * sizeof( D3DIMBufferVertex ) );
 	m_bBegan = false;
 	m_bXYZW = false;
+	for (int i = 0; i < c_MaxSwapFrame; ++i) {
+		m_pVertexBuffer[i] = nullptr;
+		m_vbAllocSize[i] = 0;
+	}
+	m_swapFrame = 0;
 }
 
 D3DIMBuffer :: ~D3DIMBuffer( )
 {
 	UTIL_Free( m_pBuffer );
+	for (int i = 0; i < c_MaxSwapFrame; ++i) {
+		if ( m_pVertexBuffer[i] ) {
+			m_pVertexBuffer[i]->Release();
+			m_pVertexBuffer[i] = nullptr;
+		}
+	}
 }
 
 void D3DIMBuffer :: EnsureBufferSize( int numVerts )
@@ -55,10 +69,20 @@ UINT D3DIMBuffer :: ReorderBufferToFVF( int fvf )
 	float *dst = ( float* )m_pBuffer;
 	int vertexSize = 0;
 
-	if ( fvf & D3DFVF_XYZ )
-		vertexSize += sizeof(FLOAT)*3;
-	else if ( fvf & D3DFVF_XYZW )
+	// Decode per-sampler texcoord float count from FVF
+	auto getTexCoordFloats = []( int fvf, int samplerIdx ) -> int {
+		int fmt = ( fvf >> ( samplerIdx * 2 + 16 ) ) & 3;
+		// 0=2D, 1=3D, 2=4D, 3=1D
+		static const int sizes[] = { 2, 3, 4, 1 };
+		return sizes[fmt];
+	};
+
+	// IMPORTANT: Check XYZW before XYZ because D3DFVF_XYZW (0x4002) includes
+	// the D3DFVF_XYZ (0x002) bit, so (fvf & D3DFVF_XYZ) is true for both.
+	if ( fvf & 0x4000 )
 		vertexSize += sizeof(FLOAT)*4;
+	else if ( fvf & D3DFVF_XYZ )
+		vertexSize += sizeof(FLOAT)*3;
 	if ( fvf & D3DFVF_DIFFUSE )
 		vertexSize += sizeof( DWORD );
 	if ( fvf & D3DFVF_SPECULAR )
@@ -67,13 +91,67 @@ UINT D3DIMBuffer :: ReorderBufferToFVF( int fvf )
 		vertexSize += sizeof(FLOAT)*3;
 
 	int numSamplers = ( fvf & D3DFVF_TEXCOUNT_MASK ) >> D3DFVF_TEXCOUNT_SHIFT;
-	vertexSize += sizeof(FLOAT)*4*numSamplers;
+	for ( int s = 0; s < numSamplers; ++s )
+		vertexSize += sizeof(FLOAT) * getTexCoordFloats( fvf, s );
 
 	for ( int i = 0; i < m_vertexCount; ++i ) {
-		if ( fvf & D3DFVF_XYZ ) {
+		if ( fvf & 0x4000 ) {
+			memcpy( dst, src->position, sizeof(FLOAT)*4 );
+			dst += 4;
+		} else if ( fvf & D3DFVF_XYZ ) {
 			memcpy( dst, src->position, sizeof(FLOAT)*3 );
 			dst += 3;
-		} else if ( fvf & D3DFVF_XYZW ) {
+		}
+		if ( fvf & D3DFVF_NORMAL ) {
+			memcpy( dst, src->normal, sizeof(FLOAT)*3 );
+			dst += 3;
+		}
+		if ( fvf & D3DFVF_DIFFUSE ) {
+			*( DWORD* )dst = src->color;
+			++dst;
+		}
+		if ( fvf & D3DFVF_SPECULAR ) {
+			*( DWORD* )dst = src->color2;
+			++dst;
+		}
+
+		int tcIdx = 0;
+		for ( int j = 0; j < D3DGlobal.maxActiveTMU; ++j ) {
+			if ( m_samplerMask & ( 1 << j ) ) {
+				int tcFloats = getTexCoordFloats( fvf, tcIdx );
+				memcpy( dst, src->texCoord[j], sizeof(FLOAT) * tcFloats );
+				dst += tcFloats;
+				++tcIdx;
+			}
+		}
+		++src;
+	}
+
+	return vertexSize;
+}
+
+UINT D3DIMBuffer :: ReorderBufferToVB( int fvf, int fvfStride, UINT *pOffset )
+{
+	const D3DIMBufferVertex *src = m_pBuffer;
+
+	// immediate mode shares the vertex array ring (NOOVERWRITE appends)
+	int requiredSize = m_vertexCount * fvfStride;
+	float *dst = D3DGlobal.pVABuffer ? D3DGlobal.pVABuffer->LockStreamVertices( requiredSize, pOffset ) : nullptr;
+	if ( !dst )
+		return 0;
+
+	// Decode per-sampler texcoord float count from FVF
+	auto getTexCoordFloats = []( int fvf, int samplerIdx ) -> int {
+		int fmt = ( fvf >> ( samplerIdx * 2 + 16 ) ) & 3;
+		static const int sizes[] = { 2, 3, 4, 1 };
+		return sizes[fmt];
+	};
+
+	for ( int i = 0; i < m_vertexCount; ++i ) {
+		if ( m_bXYZW == false ) {
+			memcpy( dst, src->position, sizeof(FLOAT)*3 );
+			dst += 3;
+		} else {
 			memcpy( dst, src->position, sizeof(FLOAT)*4 );
 			dst += 4;
 		}
@@ -90,16 +168,20 @@ UINT D3DIMBuffer :: ReorderBufferToFVF( int fvf )
 			++dst;
 		}
 
+		int tcIdx = 0;
 		for ( int j = 0; j < D3DGlobal.maxActiveTMU; ++j ) {
 			if ( m_samplerMask & ( 1 << j ) ) {
-				memcpy( dst, src->texCoord[j], sizeof(FLOAT)*4 );
-				dst += 4;
+				int tcFloats = getTexCoordFloats( fvf, tcIdx );
+				memcpy( dst, src->texCoord[j], sizeof(FLOAT) * tcFloats );
+				dst += tcFloats;
+				++tcIdx;
 			}
 		}
 		++src;
 	}
 
-	return vertexSize;
+	D3DGlobal.pVABuffer->UnlockStreamVertices();
+	return 1;
 }
 
 void D3DIMBuffer :: Begin( GLenum primType )
@@ -124,8 +206,71 @@ void D3DIMBuffer :: End( )
 		memcpy( pVertex, m_pBuffer, sizeof( D3DIMBufferVertex ) );
 	}
 
+	// Log vertex data BEFORE reorder (while it's still in D3DIMBufferVertex format)
+	if ( g_bTraceLog && m_vertexCount > 0 ) {
+		tracePrintf("  IMEnd: verts=%d prim=0x%x color=0x%08x lighting=%d\n",
+			m_vertexCount, m_primitiveType, m_pBuffer[0].color,
+			D3DState.EnableState.lightingEnabled);
+		int logCount = (m_vertexCount < 8) ? m_vertexCount : 8;
+		for ( int v = 0; v < logCount; ++v ) {
+			tracePrintf("    v[%d] pos=(%.4f,%.4f,%.4f) tc=(%.4f,%.4f) col=0x%08x\n",
+				v, m_pBuffer[v].position[0], m_pBuffer[v].position[1], m_pBuffer[v].position[2],
+				m_pBuffer[v].texCoord[0][0], m_pBuffer[v].texCoord[0][1], m_pBuffer[v].color);
+		}
+	}
+
+	// F9 one-frame dump (log enabled with F11): geometry, texcoords and the sampler
+	// state the device actually uses, to chase GUI texture artifacts
+	{
+		extern int g_qglFrameCount;
+		extern int g_qglDumpFrame;
+		if ( g_qglFrameCount == g_qglDumpFrame && g_qglDumpFrame >= 0 ) {
+			static int s_imSeq = 0;
+			static int s_imDumpFrame = -1;
+			if ( s_imDumpFrame != g_qglFrameCount ) {
+				s_imDumpFrame = g_qglFrameCount;
+				s_imSeq = 0;
+				D3DXMATRIX projMtx = *D3DGlobal.projectionMatrixStack->top();
+				const float *p = (const float*)&projMtx;
+				logPrintf("IMDUMP frame %d: viewport %u,%u %ux%u proj row0=(%g %g %g %g) row1=(%g %g %g %g) row3=(%g %g %g %g)\n",
+					g_qglFrameCount, D3DState.viewport.X, D3DState.viewport.Y, D3DState.viewport.Width, D3DState.viewport.Height,
+					p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[12], p[13], p[14], p[15]);
+			}
+			DWORD addrU = 0, addrV = 0, magF = 0, minF = 0, mipF = 0, colorOp = 0, blend = 0, src = 0, dst = 0;
+			D3DGlobal.pDevice->GetSamplerState( 0, D3DSAMP_ADDRESSU, &addrU );
+			D3DGlobal.pDevice->GetSamplerState( 0, D3DSAMP_ADDRESSV, &addrV );
+			D3DGlobal.pDevice->GetSamplerState( 0, D3DSAMP_MAGFILTER, &magF );
+			D3DGlobal.pDevice->GetSamplerState( 0, D3DSAMP_MINFILTER, &minF );
+			D3DGlobal.pDevice->GetSamplerState( 0, D3DSAMP_MIPFILTER, &mipF );
+			D3DGlobal.pDevice->GetTextureStageState( 0, D3DTSS_COLOROP, &colorOp );
+			D3DGlobal.pDevice->GetRenderState( D3DRS_ALPHABLENDENABLE, &blend );
+			D3DGlobal.pDevice->GetRenderState( D3DRS_SRCBLEND, &src );
+			D3DGlobal.pDevice->GetRenderState( D3DRS_DESTBLEND, &dst );
+			IDirect3DBaseTexture9 *tex0 = nullptr;
+			D3DGlobal.pDevice->GetTexture( 0, &tex0 );
+			UINT tw = 0, th = 0;
+			if ( tex0 && tex0->GetType() == D3DRTYPE_TEXTURE ) {
+				D3DSURFACE_DESC desc;
+				if ( SUCCEEDED( ((IDirect3DTexture9*)tex0)->GetLevelDesc( 0, &desc ) ) ) { tw = desc.Width; th = desc.Height; }
+			}
+			logPrintf("IMDUMP[%d]: prim=0x%x verts=%d tex0=%p %ux%u addrU=%u addrV=%u mag=%u min=%u mip=%u colorOp=%u blend=%u src=%u dst=%u texEnabled=%u envMode=0x%x\n",
+				s_imSeq++, m_primitiveType, m_vertexCount, tex0, tw, th, addrU, addrV, magF, minF, mipF, colorOp, blend, src, dst,
+				(unsigned)D3DState.EnableState.textureEnabled[0], D3DState.TextureState.TextureCombineState[0].envMode);
+			if ( tex0 ) tex0->Release();
+			D3DState_DumpStages();
+			int logCount = (m_vertexCount < 8) ? m_vertexCount : 8;
+			for ( int v = 0; v < logCount; ++v ) {
+				logPrintf("    v[%d] pos=(%.3f,%.3f) tc0=(%.5f,%.5f) col=%08x\n",
+					v, m_pBuffer[v].position[0], m_pBuffer[v].position[1],
+					m_pBuffer[v].texCoord[0][0], m_pBuffer[v].texCoord[0][1], m_pBuffer[v].color);
+			}
+		}
+	}
+
 	//build FVF
-	int iFVF = D3DFVF_NORMAL | D3DFVF_DIFFUSE;
+	int iFVF = D3DFVF_DIFFUSE;
+	if ( !D3DGlobal.settings.remixProfile || D3DState.EnableState.lightingEnabled )
+		iFVF |= D3DFVF_NORMAL;
 	if ( m_bXYZW )
 		iFVF |= D3DFVF_XYZW;
 	else
@@ -140,65 +285,145 @@ void D3DIMBuffer :: End( )
 	for ( int i = 0; i < D3DGlobal.maxActiveTMU; ++i ) {
 		if ( D3DState.EnableState.textureEnabled[i] ) {
 			m_samplerMask |= ( 1 << i );
-			iFVF |= D3DFVF_TEXCOORDSIZE4( numSamplers );
+			if ( D3DGlobal.settings.remixProfile )
+				iFVF |= D3DFVF_TEXCOORDSIZE2( numSamplers );
+			else
+				iFVF |= D3DFVF_TEXCOORDSIZE4( numSamplers );
 			++numSamplers;
 		}
 	}
 	iFVF |= ( numSamplers << D3DFVF_TEXCOUNT_SHIFT );
 
-	HRESULT hr = D3DGlobal.pDevice->SetFVF( iFVF );
+	HRESULT hr = D3DCache_SetFVF( iFVF );
 	if ( FAILED( hr ) ) {
 		D3DGlobal.lastError = hr;
+		tracePrintf("  IMEnd: SetFVF(0x%x) FAILED hr=0x%08x\n", iFVF, hr);
 		m_vertexCount = 0;
 		return;
 	}
 
-	//reorder buffer, so it will contain a properly aligned data according to FVF
-	UINT vertexSize = ReorderBufferToFVF( iFVF );
-
+	// Determine primitive type and count
+	D3DPRIMITIVETYPE d3dPrimType;
+	UINT primCount = 0;
 	switch ( m_primitiveType )
 	{
 	case GL_POINTS:
-		hr = D3DGlobal.pDevice->DrawPrimitiveUP( D3DPT_POINTLIST, m_vertexCount, m_pBuffer, vertexSize );
+		d3dPrimType = D3DPT_POINTLIST;
+		primCount = m_vertexCount;
 		break;
-
 	case GL_LINES:
-		hr = D3DGlobal.pDevice->DrawPrimitiveUP( D3DPT_LINELIST, m_vertexCount / 2, m_pBuffer, vertexSize );
+		d3dPrimType = D3DPT_LINELIST;
+		primCount = m_vertexCount / 2;
 		break;
-
 	case GL_LINE_STRIP:
 	case GL_LINE_LOOP:
-		hr = D3DGlobal.pDevice->DrawPrimitiveUP( D3DPT_LINESTRIP, m_vertexCount - 1, m_pBuffer, vertexSize );
+		d3dPrimType = D3DPT_LINESTRIP;
+		primCount = m_vertexCount - 1;
 		break;
-
 	case GL_QUADS:
-		// quads are converted to triangles while specifying vertices
 	case GL_TRIANGLES:
-		// D3DPT_TRIANGLELIST models GL_TRIANGLES when used for either a single triangle or multiple triangles
-		hr = D3DGlobal.pDevice->DrawPrimitiveUP( D3DPT_TRIANGLELIST, m_vertexCount / 3, m_pBuffer, vertexSize );
+		d3dPrimType = D3DPT_TRIANGLELIST;
+		primCount = m_vertexCount / 3;
 		break;
-
 	case GL_QUAD_STRIP:
-		// quadstrip is EXACT the same as tristrip
 	case GL_TRIANGLE_STRIP:
-		// regular tristrip
-		hr = D3DGlobal.pDevice->DrawPrimitiveUP( D3DPT_TRIANGLESTRIP, m_vertexCount - 2, m_pBuffer, vertexSize );
+		d3dPrimType = D3DPT_TRIANGLESTRIP;
+		primCount = m_vertexCount - 2;
 		break;
-
 	case GL_POLYGON:
-		// a GL_POLYGON has the same vertex layout and order as a trifan, and can be used interchangably in OpenGL
 	case GL_TRIANGLE_FAN:
-		// regular trifan
-		hr = D3DGlobal.pDevice->DrawPrimitiveUP( D3DPT_TRIANGLEFAN, m_vertexCount - 2, m_pBuffer, vertexSize );
+		d3dPrimType = D3DPT_TRIANGLEFAN;
+		primCount = m_vertexCount - 2;
 		break;
-		
 	default:
-		// unsupported mode
 		logPrintf( "WARNING: glBegin - unsupported mode 0x%x\n", m_primitiveType );
-		break;
+		m_bBegan = false;
+		return;
+	}
+
+	if ( primCount == 0 ) {
+		m_bBegan = false;
+		return;
+	}
+
+	if ( D3DGlobal.settings.remixProfile )
+	{
+		// Compute FVF stride (must match ReorderBufferToFVF logic)
+		auto getTexCoordFloats = []( int fvf, int samplerIdx ) -> int {
+			int fmt = ( fvf >> ( samplerIdx * 2 + 16 ) ) & 3;
+			static const int sizes[] = { 2, 3, 4, 1 };
+			return sizes[fmt];
+		};
+		int fvfStride = 0;
+		if ( iFVF & 0x4000 )
+			fvfStride += sizeof(FLOAT)*4;
+		else if ( iFVF & D3DFVF_XYZ )
+			fvfStride += sizeof(FLOAT)*3;
+		if ( iFVF & D3DFVF_NORMAL )
+			fvfStride += sizeof(FLOAT)*3;
+		if ( iFVF & D3DFVF_DIFFUSE )
+			fvfStride += sizeof(DWORD);
+		if ( iFVF & D3DFVF_SPECULAR )
+			fvfStride += sizeof(DWORD);
+		for ( int s = 0; s < numSamplers; ++s )
+			fvfStride += sizeof(FLOAT) * getTexCoordFloats( iFVF, s );
+
+		if ( g_bTraceLog ) {
+			tracePrintf("  IMEnd: FVF=0x%x vertSize=%d texUnits=%d (VB path)\n", iFVF, fvfStride, numSamplers);
+		}
+
+		UINT streamOffset = 0;
+		if ( ReorderBufferToVB( iFVF, fvfStride, &streamOffset ) ) {
+			hr = D3DCache_SetStreamSource0( D3DGlobal.pVABuffer->GetStreamVertexBuffer(), streamOffset, fvfStride );
+			if ( SUCCEEDED( hr ) ) {
+				D3DGuiClamp gc;
+				D3DState_BeginGuiClamp( gc, TexCoordsInUnitRange() );
+				hr = D3DGlobal.pDevice->DrawPrimitive( d3dPrimType, 0, primCount );
+				++g_d3dCalls[D3DCALL_DRAW];
+				D3DState_EndGuiClamp( gc );
+			}
+			if ( g_bTraceLog && FAILED( hr ) ) {
+				tracePrintf("  IMEnd: DrawPrimitive FAILED hr=0x%08x\n", hr);
+			}
+		}
+	}
+	else
+	{
+		const bool tcInRange = TexCoordsInUnitRange();
+		//reorder buffer in-place for DrawPrimitiveUP
+		UINT vertexSize = ReorderBufferToFVF( iFVF );
+
+		if ( g_bTraceLog ) {
+			tracePrintf("  IMEnd: FVF=0x%x vertSize=%u texUnits=%d\n", iFVF, vertexSize, numSamplers);
+		}
+
+		D3DGuiClamp gc;
+		D3DState_BeginGuiClamp( gc, tcInRange );
+		hr = D3DGlobal.pDevice->DrawPrimitiveUP( d3dPrimType, primCount, m_pBuffer, vertexSize );
+		++g_d3dCalls[D3DCALL_DRAW];
+		D3DState_EndGuiClamp( gc );
+		// DrawPrimitiveUP leaves stream 0 and the index buffer unset
+		D3DCache_InvalidateStreams();
+		if ( g_bTraceLog && FAILED( hr ) ) {
+			tracePrintf("  IMEnd: DrawPrimitiveUP FAILED hr=0x%08x\n", hr);
+		}
 	}
 
 	m_bBegan = false;
+}
+
+bool D3DIMBuffer :: TexCoordsInUnitRange() const
+{
+	const int tmu = D3DState_GuiClampTMU();
+	if (tmu < 0)
+		return false;
+	const float eps = 1e-4f;
+	for (int v = 0; v < m_vertexCount; ++v) {
+		const float *tc = m_pBuffer[v].texCoord[tmu];
+		if (tc[0] < -eps || tc[0] > 1.0f + eps || tc[1] < -eps || tc[1] > 1.0f + eps)
+			return false;
+	}
+	return true;
 }
 
 void D3DIMBuffer :: SetupTexCoords( D3DIMBufferVertex *pVertex, int stage )
@@ -456,10 +681,20 @@ OPENGL_API void WINAPI glColor3dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glColor3f( GLfloat red, GLfloat green, GLfloat blue )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR4F; e.f[0] = red; e.f[1] = green; e.f[2] = blue; e.f[3] = 1.0f;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor( red, green, blue, 1.0f );
 }
 OPENGL_API void WINAPI glColor3fv( const GLfloat *v )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR4F; e.f[0] = v[0]; e.f[1] = v[1]; e.f[2] = v[2]; e.f[3] = 1.0f;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor( v[0], v[1], v[2], 1.0f );
 }
 OPENGL_API void WINAPI glColor3i( GLint red, GLint green, GLint blue )
@@ -480,10 +715,20 @@ OPENGL_API void WINAPI glColor3sv( const GLshort *v )
 }
 OPENGL_API void WINAPI glColor3ub( GLubyte red, GLubyte green, GLubyte blue )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR4F; e.f[0] = red/255.0f; e.f[1] = green/255.0f; e.f[2] = blue/255.0f; e.f[3] = 1.0f;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor( red, green, blue, 0xFF );
 }
 OPENGL_API void WINAPI glColor3ubv( const GLubyte *v )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR4F; e.f[0] = v[0]/255.0f; e.f[1] = v[1]/255.0f; e.f[2] = v[2]/255.0f; e.f[3] = 1.0f;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor( v[0], v[1], v[2], 0xFF );
 }
 OPENGL_API void WINAPI glColor3ui( GLuint red, GLuint green, GLuint blue )
@@ -520,10 +765,20 @@ OPENGL_API void WINAPI glColor4dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glColor4f( GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR4F; e.f[0] = red; e.f[1] = green; e.f[2] = blue; e.f[3] = alpha;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor( red, green, blue, alpha );
 }
 OPENGL_API void WINAPI glColor4fv( const GLfloat *v )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR4F; e.f[0] = v[0]; e.f[1] = v[1]; e.f[2] = v[2]; e.f[3] = v[3];
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor( v[0], v[1], v[2], v[3] );
 }
 OPENGL_API void WINAPI glColor4i( GLint red, GLint green, GLint blue, GLint alpha )
@@ -544,10 +799,20 @@ OPENGL_API void WINAPI glColor4sv( const GLshort *v )
 }
 OPENGL_API void WINAPI glColor4ub( GLubyte red, GLubyte green, GLubyte blue, GLubyte alpha )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR4F; e.f[0] = red/255.0f; e.f[1] = green/255.0f; e.f[2] = blue/255.0f; e.f[3] = alpha/255.0f;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor( red, green, blue, alpha );
 }
 OPENGL_API void WINAPI glColor4ubv( const GLubyte *v )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_COLOR4F; e.f[0] = v[0]/255.0f; e.f[1] = v[1]/255.0f; e.f[2] = v[2]/255.0f; e.f[3] = v[3]/255.0f;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor( v[0], v[1], v[2], v[3] );
 }
 OPENGL_API void WINAPI glColor4ui( GLuint red, GLuint green, GLuint blue, GLuint alpha )
@@ -584,6 +849,11 @@ OPENGL_API void WINAPI glSecondaryColor3dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glSecondaryColor3f( GLfloat red, GLfloat green, GLfloat blue )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_SECONDARY_COLOR3F; e.f[0] = red; e.f[1] = green; e.f[2] = blue;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetColor2( red, green, blue );
 }
 OPENGL_API void WINAPI glSecondaryColor3fv( const GLfloat *v )
@@ -648,10 +918,20 @@ OPENGL_API void WINAPI glNormal3dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glNormal3f( GLfloat nx, GLfloat ny, GLfloat nz )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_NORMAL3F; e.f[0] = nx; e.f[1] = ny; e.f[2] = nz;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetNormal( nx, ny, nz );
 }
 OPENGL_API void WINAPI glNormal3fv( const GLfloat *v )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_NORMAL3F; e.f[0] = v[0]; e.f[1] = v[1]; e.f[2] = v[2];
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetNormal( v[0], v[1], v[2] );
 }
 OPENGL_API void WINAPI glNormal3i( GLint nx, GLint ny, GLint nz )
@@ -712,10 +992,20 @@ OPENGL_API void WINAPI glTexCoord2dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glTexCoord2f( GLfloat s, GLfloat t )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEXCOORD4F; e.f[0] = s; e.f[1] = t; e.f[2] = 0.0f; e.f[3] = 1.0f;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetTexCoord( GL_TEXTURE0_ARB, s, t, 0.0f, 1.0f );
 }
 OPENGL_API void WINAPI glTexCoord2fv( const GLfloat *v )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEXCOORD4F; e.f[0] = v[0]; e.f[1] = v[1]; e.f[2] = 0.0f; e.f[3] = 1.0f;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetTexCoord( GL_TEXTURE0_ARB, v[0], v[1], 0.0f, 1.0f );
 }
 OPENGL_API void WINAPI glTexCoord2i( GLint s, GLint t )
@@ -776,6 +1066,11 @@ OPENGL_API void WINAPI glTexCoord4dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glTexCoord4f( GLfloat s, GLfloat t, GLfloat r, GLfloat q )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_TEXCOORD4F; e.f[0] = s; e.f[1] = t; e.f[2] = r; e.f[3] = q;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetTexCoord( GL_TEXTURE0_ARB, s, t, r, q );
 }
 OPENGL_API void WINAPI glTexCoord4fv( const GLfloat *v )
@@ -904,6 +1199,11 @@ OPENGL_API void WINAPI glMultiTexCoord4i( GLenum target, GLint s, GLint t, GLint
 }
 OPENGL_API void WINAPI glMultiTexCoord4f( GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_MULTITEXCOORD4F; e.e[0] = target; e.f[1] = s; e.f[2] = t; e.f[3] = r; e.f[4] = q;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_SetTexCoord( target, s, t, r, q );
 }
 OPENGL_API void WINAPI glMultiTexCoord4d( GLenum target, GLdouble s, GLdouble t, GLdouble r, GLdouble q )
@@ -1025,6 +1325,11 @@ OPENGL_API void WINAPI glVertex2dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glVertex2f( GLfloat x, GLfloat y )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_VERTEX2F; e.f[0] = x; e.f[1] = y;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_AddVertex( x, y, 0.0f );
 }
 OPENGL_API void WINAPI glVertex2fv( const GLfloat *v )
@@ -1057,10 +1362,20 @@ OPENGL_API void WINAPI glVertex3dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glVertex3f( GLfloat x, GLfloat y, GLfloat z )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_VERTEX3F; e.f[0] = x; e.f[1] = y; e.f[2] = z;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_AddVertex( x, y, z );
 }
 OPENGL_API void WINAPI glVertex3fv( const GLfloat *v )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_VERTEX3F; e.f[0] = v[0]; e.f[1] = v[1]; e.f[2] = v[2];
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_AddVertex( v[0], v[1], v[2] );
 }
 OPENGL_API void WINAPI glVertex3i( GLint x, GLint y, GLint z )
@@ -1089,6 +1404,11 @@ OPENGL_API void WINAPI glVertex4dv( const GLdouble *v )
 }
 OPENGL_API void WINAPI glVertex4f( GLfloat x, GLfloat y, GLfloat z, GLfloat w )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_VERTEX4F; e.f[0] = x; e.f[1] = y; e.f[2] = z; e.f[3] = w;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_AddVertex( x, y, z, w );
 }
 OPENGL_API void WINAPI glVertex4fv( const GLfloat *v )
@@ -1117,6 +1437,12 @@ OPENGL_API void WINAPI glVertex4sv( const GLshort *v )
 //=========================================
 OPENGL_API void WINAPI glBegin( GLenum mode )
 {
+	tracePrintf("glBegin(0x%x)\n", mode);
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_BEGIN; e.e[0] = mode;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3DState_Check( );
 	D3DState_AssureBeginScene( );
 	assert( D3DGlobal.pIMBuffer != NULL );
@@ -1125,8 +1451,21 @@ OPENGL_API void WINAPI glBegin( GLenum mode )
 
 OPENGL_API void WINAPI glEnd( )
 {
+	tracePrintf("glEnd()\n");
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_END;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	assert( D3DGlobal.pIMBuffer != NULL );
+	LARGE_INTEGER t0, t1;
+	QueryPerformanceCounter(&t0);
 	D3DGlobal.pIMBuffer->End( );
+	QueryPerformanceCounter(&t1);
+	extern long long g_qglIMTicks;
+	extern int g_qglIMDraws;
+	g_qglIMTicks += t1.QuadPart - t0.QuadPart;
+	++g_qglIMDraws;
 }
 
 //=========================================
@@ -1155,6 +1494,11 @@ OPENGL_API void WINAPI glRectdv( const GLdouble *v1, const GLdouble *v2 )
 }
 OPENGL_API void WINAPI glRectf( GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2 )
 {
+	if (D3DList_IsRecording()) {
+		D3DListEntry e; e.cmd = DL_CMD_RECTF; e.f[0] = x1; e.f[1] = y1; e.f[2] = x2; e.f[3] = y2;
+		g_pListManager->AddCommand(e);
+		if (!D3DList_ShouldExecute()) return;
+	}
 	D3D_Rect( x1, y1, x2, y2 );
 }
 OPENGL_API void WINAPI glRectfv( const GLfloat *v1, const GLfloat *v2 )

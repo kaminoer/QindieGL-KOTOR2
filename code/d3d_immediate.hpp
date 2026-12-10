@@ -24,6 +24,7 @@
 class D3DIMBuffer
 {
 	static const size_t c_IMBufferGrowSize = 256;
+	static const int c_MaxSwapFrame = 4;
 	typedef struct
 	{
 		float position[4];
@@ -43,10 +44,15 @@ public:
 protected:
 	void EnsureBufferSize( int numVerts );
 	UINT ReorderBufferToFVF( int fvf );
+	UINT ReorderBufferToVB( int fvf, int fvfStride, UINT *pOffset );
+	bool TexCoordsInUnitRange() const;
 	void SetupTexCoords( D3DIMBufferVertex *pVertex, int stage );
 
 private:
 	D3DIMBufferVertex *m_pBuffer;
+	IDirect3DVertexBuffer9 *m_pVertexBuffer[c_MaxSwapFrame];
+	int			m_vbAllocSize[c_MaxSwapFrame];
+	int			m_swapFrame;
 	DWORD		m_samplerMask;
 	GLenum		m_primitiveType;
 	int			m_maxVertexCount;

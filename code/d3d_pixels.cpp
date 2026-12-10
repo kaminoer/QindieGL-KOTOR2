@@ -23,6 +23,7 @@
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
 #include "d3d_pixels.hpp"
+#include "d3d_matrix_stack.hpp"
 
 //==================================================================================
 // Pixel operations
@@ -1107,6 +1108,9 @@ HRESULT D3DPixels_Pack( int width, int height, int depth, int hpitch, int vpitch
 
 OPENGL_API void WINAPI glReadPixels( GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid *pixels )
 {
+	extern int g_qglFramebufferCopies;
+	++g_qglFramebufferCopies;
+	tracePrintf("glReadPixels(%d, %d, %d, %d, 0x%x, 0x%x, %p)\n", x, y, width, height, format, type, pixels);
 	if(!D3DGlobal.pDevice) {
 		D3DGlobal.lastError = E_FAIL;
 		return;
@@ -1117,105 +1121,102 @@ OPENGL_API void WINAPI glReadPixels( GLint x, GLint y, GLsizei width, GLsizei he
 
 	if( format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX ) 
 	{
-		static bool msgPrinted = false;
-		if(!msgPrinted) {
-			logPrintf("WARNING: glReadPixels: reading depth-stencil is not supported\n");
-			msgPrinted = true;
+		// Try to read depth/stencil via INTZ texture (supported on NVIDIA/AMD)
+		// INTZ is a vendor FourCC that allows depth as a readable texture
+		static const D3DFORMAT D3DFMT_INTZ = (D3DFORMAT)MAKEFOURCC('I','N','T','Z');
+		bool readOk = false;
+
+		LPDIRECT3DSURFACE9 lpDepthSurface = nullptr;
+		hr = D3DGlobal.pDevice->GetDepthStencilSurface( &lpDepthSurface );
+		if (SUCCEEDED(hr)) {
+			D3DSURFACE_DESC dsDesc;
+			hr = lpDepthSurface->GetDesc(&dsDesc);
+			if (SUCCEEDED(hr)) {
+				// Try lockable depth via INTZ texture
+				LPDIRECT3DTEXTURE9 pINTZTex = nullptr;
+				hr = D3DGlobal.pDevice->CreateTexture(
+					dsDesc.Width, dsDesc.Height, 1,
+					D3DUSAGE_DEPTHSTENCIL,
+					D3DFMT_INTZ,
+					D3DPOOL_DEFAULT,
+					&pINTZTex, nullptr);
+
+				if (SUCCEEDED(hr)) {
+					LPDIRECT3DSURFACE9 pINTZSurface = nullptr;
+					pINTZTex->GetSurfaceLevel(0, &pINTZSurface);
+					// Copy depth data to INTZ surface
+					hr = D3DGlobal.pDevice->StretchRect(lpDepthSurface, nullptr, pINTZSurface, nullptr, D3DTEXF_NONE);
+					if (SUCCEEDED(hr)) {
+						D3DLOCKED_RECT lr;
+						// INTZ textures are lockable for reading
+						hr = pINTZTex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY);
+						if (SUCCEEDED(hr)) {
+							int flippedY = dsDesc.Height - (height + y);
+							for (int row = 0; row < height; ++row) {
+								const DWORD *srcRow = (const DWORD*)((const BYTE*)lr.pBits + (flippedY + row) * lr.Pitch);
+								for (int col = 0; col < width; ++col) {
+									int srcCol = x + col;
+									if (srcCol < 0 || srcCol >= (int)dsDesc.Width) continue;
+									DWORD depthRaw = srcRow[srcCol]; // INTZ: 24-bit depth in upper 24, 8-bit stencil in lower 8
+
+									if (format == GL_DEPTH_COMPONENT) {
+										GLfloat depthVal = (GLfloat)((depthRaw >> 8) & 0x00FFFFFF) / (GLfloat)0x00FFFFFF;
+										int dstIdx = row * width + col;
+										switch (type) {
+										case GL_UNSIGNED_BYTE:  ((GLubyte*)pixels)[dstIdx] = (GLubyte)(depthVal * 255.0f); break;
+										case GL_UNSIGNED_SHORT: ((GLushort*)pixels)[dstIdx] = (GLushort)(depthVal * 65535.0f); break;
+										case GL_UNSIGNED_INT:   ((GLuint*)pixels)[dstIdx] = (GLuint)(depthVal * 4294967295.0); break;
+										case GL_FLOAT:          ((GLfloat*)pixels)[dstIdx] = depthVal; break;
+										default:                ((GLfloat*)pixels)[dstIdx] = depthVal; break;
+										}
+									} else { // GL_STENCIL_INDEX
+										GLubyte stencilVal = (GLubyte)(depthRaw & 0xFF);
+										int dstIdx = row * width + col;
+										switch (type) {
+										case GL_UNSIGNED_BYTE:  ((GLubyte*)pixels)[dstIdx] = stencilVal; break;
+										case GL_UNSIGNED_SHORT: ((GLushort*)pixels)[dstIdx] = (GLushort)stencilVal; break;
+										case GL_UNSIGNED_INT:   ((GLuint*)pixels)[dstIdx] = (GLuint)stencilVal; break;
+										case GL_FLOAT:          ((GLfloat*)pixels)[dstIdx] = (GLfloat)stencilVal / 255.0f; break;
+										default:                ((GLubyte*)pixels)[dstIdx] = stencilVal; break;
+										}
+									}
+								}
+							}
+							pINTZTex->UnlockRect(0);
+							readOk = true;
+						}
+					}
+					if (pINTZSurface) pINTZSurface->Release();
+					pINTZTex->Release();
+				}
+			}
+			lpDepthSurface->Release();
 		}
-		for(int i = 0; i < height; ++i) {
-			for(int j = 0; j < width; ++j) {
-				switch(type) {
-				case GL_UNSIGNED_BYTE:
-					*((GLubyte*)pixels + i*height + j) = 0;
-					break;
-				case GL_BYTE:
-					*((GLbyte*)pixels + i*height + j) = 0;
-					break;
-				case GL_UNSIGNED_SHORT:
-					*((GLushort*)pixels + i*height + j) = 0;
-					break;
-				case GL_SHORT:
-					*((GLshort*)pixels + i*height + j) = 0;
-					break;
-				case GL_UNSIGNED_INT:
-					*((GLuint*)pixels + i*height + j) = 0;
-					break;
-				case GL_INT:
-					*((GLint*)pixels + i*height + j) = 0;
-					break;
-				case GL_FLOAT:
-					*((GLfloat*)pixels + i*height + j) = 0;
-					break;
-				default:
-					logPrintf("WARNING: Texture data type 0x%x is not supported\n", type);
-					D3DGlobal.lastError = E_INVALIDARG;
-					break;
+
+		if (!readOk) {
+			// Fallback: zero-fill the buffer (INTZ not supported or failed)
+			static bool msgPrinted = false;
+			if (!msgPrinted) {
+				logPrintf("WARNING: glReadPixels: depth/stencil readback not supported on this GPU\n");
+				msgPrinted = true;
+			}
+			for (int i = 0; i < height; ++i) {
+				for (int j = 0; j < width; ++j) {
+					int idx = i * width + j;
+					switch (type) {
+					case GL_UNSIGNED_BYTE:  ((GLubyte*)pixels)[idx] = 0; break;
+					case GL_BYTE:           ((GLbyte*)pixels)[idx] = 0; break;
+					case GL_UNSIGNED_SHORT: ((GLushort*)pixels)[idx] = 0; break;
+					case GL_SHORT:          ((GLshort*)pixels)[idx] = 0; break;
+					case GL_UNSIGNED_INT:   ((GLuint*)pixels)[idx] = 0; break;
+					case GL_INT:            ((GLint*)pixels)[idx] = 0; break;
+					case GL_FLOAT:          ((GLfloat*)pixels)[idx] = (format == GL_DEPTH_COMPONENT) ? 1.0f : 0.0f; break;
+					default:                break;
+					}
 				}
 			}
 		}
 		return;
-	/*	D3DSURFACE_DESC desc;
-		LPDIRECT3DSURFACE9 lpDS;
-		LPDIRECT3DSURFACE9 lpDS2;
-
-		hr = D3DGlobal.pDevice->GetDepthStencilSurface( &lpRenderTarget );
-		if(FAILED(hr)) {
-			D3DGlobal.lastError = hr;
-			logPrintf("WARNING: glReadPixels: GetDepthStencilSurface failed with error '%s'\n", DXGetErrorString9(hr));
-			return;
-		} 
-		hr = lpRenderTarget->GetDesc(&desc);
-		if(FAILED(hr)) {
-			D3DGlobal.lastError = hr;
-			logPrintf("WARNING: glReadPixels: GetDesc failed with error '%s'\n", DXGetErrorString9(hr));
-			return;
-		}
-
-		hr = D3DGlobal.pDevice->CreateDepthStencilSurface( desc.Width, 
-														desc.Height, 
-														desc.Format, 
-														D3DMULTISAMPLE_NONE, 
-														0, FALSE, 
-														&lpDS, nullptr );
-		if(FAILED(hr)) {
-			D3DGlobal.lastError = hr;
-			logPrintf("WARNING: glReadPixels: CreateDepthStencilSurface failed with error '%s'\n", DXGetErrorString9(hr));
-			return;
-		}
-
-		hr = D3DGlobal.pDevice->StretchRect( lpRenderTarget, nullptr, lpDS, nullptr, D3DTEXF_NONE );
-		if(FAILED(hr)) {
-			D3DGlobal.lastError = hr;
-			logPrintf("WARNING: glReadPixels: StretchRect failed with error '%s'\n", DXGetErrorString9(hr));
-			return;
-		}
-
-		lpRenderTarget->Release();
-
-		//create offscreen surface that will hold an antialiased screen image
-		hr = D3DGlobal.pDevice->CreateOffscreenPlainSurface( desc.Width, 
-															 desc.Height, 
-															 D3DFMT_D16_LOCKABLE, 
-															 D3DPOOL_SYSTEMMEM, 
-															 &lpDS2, nullptr );
-		if(FAILED(hr)) {
-			D3DGlobal.lastError = hr;
-			logPrintf("WARNING: glReadPixels: CreateOffscreenPlainSurface failed with error '%s'\n", DXGetErrorString9(hr));
-			return;
-		}
-
-		hr = D3DGlobal.pDevice->GetRenderTargetData( lpDS, lpDS2 );
-		if(FAILED(hr)) {
-			D3DGlobal.lastError = hr;
-			logPrintf("WARNING: glReadPixels: GetRenderTargetData failed with error '%s'\n", DXGetErrorString9(hr));
-			return;
-		}
-
-		lpDS->Release();
-		lpDS2->Release();
-
-		logPrintf("WARNING: glReadPixels: reading depth will be ok\n");
-		return;*/
 	} else {
 		D3DSURFACE_DESC desc;
 
@@ -1308,12 +1309,6 @@ OPENGL_API void WINAPI glReadPixels( GLint x, GLint y, GLsizei width, GLsizei he
 		D3DGlobal.lastError = hr;
 	}
 
-	if( format == GL_DEPTH_COMPONENT )
-	{
-		logPrintf("glReadPixels(GL_DEPTH_COMPONENT): %i %i %i %i\n", x,y,width,height);
-		logPrintf("glReadPixels(GL_DEPTH_COMPONENT): %f\n", *(GLfloat*)pixels);
-	}
-	
 	//And we are done
 	D3DGlobal.pSystemMemRT->UnlockRect();
 
@@ -1321,14 +1316,195 @@ OPENGL_API void WINAPI glReadPixels( GLint x, GLint y, GLsizei width, GLsizei he
 		lpRenderTarget->Release();
 }
 
-OPENGL_API void WINAPI glCopyPixels( GLint, GLint, GLsizei, GLsizei, GLenum )
+OPENGL_API void WINAPI glCopyPixels( GLint x, GLint y, GLsizei width, GLsizei height, GLenum type )
 {
-	logPrintf("WARNING: glCopyPixels is not supported\n");
+	if (!D3DGlobal.pDevice || !D3DState.RasterPosState.valid) return;
+	if (width <= 0 || height <= 0) return;
+	if (type != GL_COLOR) {
+		logPrintf("WARNING: glCopyPixels: only GL_COLOR type is supported\n");
+		return;
+	}
+
+	HRESULT hr;
+
+	// Read pixels from framebuffer at (x,y)
+	LPDIRECT3DSURFACE9 lpRT = nullptr;
+	hr = D3DGlobal.pDevice->GetRenderTarget(0, &lpRT);
+	if (FAILED(hr)) return;
+
+	D3DSURFACE_DESC desc;
+	lpRT->GetDesc(&desc);
+
+	// Create offscreen surface if needed
+	LPDIRECT3DSURFACE9 lpOff = nullptr;
+	hr = D3DGlobal.pDevice->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &lpOff, nullptr);
+	if (FAILED(hr)) { lpRT->Release(); return; }
+
+	hr = D3DGlobal.pDevice->GetRenderTargetData(lpRT, lpOff);
+	if (FAILED(hr)) { lpOff->Release(); lpRT->Release(); return; }
+
+	// Create a texture from the copied region
+	LPDIRECT3DTEXTURE9 pTex = nullptr;
+	hr = D3DGlobal.pDevice->CreateTexture(width, height, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &pTex, nullptr);
+	if (FAILED(hr)) { lpOff->Release(); lpRT->Release(); return; }
+
+	// Lock source and dest
+	D3DLOCKED_RECT srcLR, dstLR;
+	int srcY = desc.Height - (height + y);  // flip Y for OpenGL convention
+	RECT srcRect = { x, srcY, x + width, srcY + height };
+	hr = lpOff->LockRect(&srcLR, &srcRect, D3DLOCK_READONLY);
+	if (SUCCEEDED(hr)) {
+		hr = pTex->LockRect(0, &dstLR, nullptr, 0);
+		if (SUCCEEDED(hr)) {
+			for (int row = 0; row < height; ++row) {
+				memcpy((BYTE*)dstLR.pBits + row * dstLR.Pitch,
+					   (BYTE*)srcLR.pBits + row * srcLR.Pitch,
+					   width * 4);
+			}
+			pTex->UnlockRect(0);
+		}
+		lpOff->UnlockRect();
+	}
+	lpOff->Release();
+	lpRT->Release();
+
+	// Draw textured quad at raster position
+	D3DState_AssureBeginScene();
+
+	float rasterX = D3DState.RasterPosState.position[0];
+	float rasterY = (float)D3DGlobal.hCurrentMode.Height - D3DState.RasterPosState.position[1];
+
+	struct DrawPixelVertex {
+		float x, y, z, rhw;
+		float u, v;
+	};
+	DrawPixelVertex verts[4] = {
+		{ rasterX,           rasterY - height, 0.5f, 1.0f, 0.0f, 0.0f },
+		{ rasterX + width,   rasterY - height, 0.5f, 1.0f, 1.0f, 0.0f },
+		{ rasterX,           rasterY,          0.5f, 1.0f, 0.0f, 1.0f },
+		{ rasterX + width,   rasterY,          0.5f, 1.0f, 1.0f, 1.0f },
+	};
+
+	// Save and set minimal render state for pixel drawing
+	DWORD oldFVF;
+	D3DGlobal.pDevice->GetFVF(&oldFVF);
+	LPDIRECT3DBASETEXTURE9 oldTex = nullptr;
+	D3DGlobal.pDevice->GetTexture(0, &oldTex);
+	DWORD oldLighting, oldFog, oldAlphaBlend, oldCull;
+	D3DGlobal.pDevice->GetRenderState(D3DRS_LIGHTING, &oldLighting);
+	D3DGlobal.pDevice->GetRenderState(D3DRS_FOGENABLE, &oldFog);
+	D3DGlobal.pDevice->GetRenderState(D3DRS_ALPHABLENDENABLE, &oldAlphaBlend);
+	D3DGlobal.pDevice->GetRenderState(D3DRS_CULLMODE, &oldCull);
+
+	D3DCache_SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+	D3DCache_SetTexture(0, pTex);
+	D3DCache_SetRenderState(D3DRS_LIGHTING, FALSE);
+	D3DCache_SetRenderState(D3DRS_FOGENABLE, FALSE);
+	D3DCache_SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	D3DCache_SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	D3DCache_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	D3DCache_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	D3DCache_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	D3DCache_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+
+	D3DGlobal.pDevice->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts, sizeof(DrawPixelVertex));
+	D3DCache_InvalidateStreams();
+
+	// Restore state
+	D3DCache_SetFVF(oldFVF);
+	D3DCache_SetTexture(0, oldTex);
+	if (oldTex) oldTex->Release();
+	D3DCache_SetRenderState(D3DRS_LIGHTING, oldLighting);
+	D3DCache_SetRenderState(D3DRS_FOGENABLE, oldFog);
+	D3DCache_SetRenderState(D3DRS_ALPHABLENDENABLE, oldAlphaBlend);
+	D3DCache_SetRenderState(D3DRS_CULLMODE, oldCull);
+	D3DState.TextureState.textureSamplerStateChanged = TRUE;
+	for (int i = 0; i < MAX_D3D_TMU; ++i)
+		D3DState.TextureState.textureEnvModeChanged[i] = TRUE;
+
+	pTex->Release();
 }
 
-OPENGL_API void glDrawPixels( GLsizei, GLsizei, GLenum, GLenum, const GLvoid* )
+OPENGL_API void WINAPI glDrawPixels( GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels )
 {
-	logPrintf("WARNING: glDrawPixels is not supported\n");
+	if (!D3DGlobal.pDevice || !D3DState.RasterPosState.valid) return;
+	if (width <= 0 || height <= 0 || !pixels) return;
+
+	HRESULT hr;
+
+	// Create a temporary A8R8G8B8 texture
+	LPDIRECT3DTEXTURE9 pTex = nullptr;
+	hr = D3DGlobal.pDevice->CreateTexture(width, height, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &pTex, nullptr);
+	if (FAILED(hr)) {
+		logPrintf("WARNING: glDrawPixels: CreateTexture failed\n");
+		return;
+	}
+
+	// Unpack pixel data into the texture
+	D3DLOCKED_RECT lr;
+	hr = pTex->LockRect(0, &lr, nullptr, 0);
+	if (FAILED(hr)) { pTex->Release(); return; }
+
+	hr = D3DPixels_Unpack(width, height, 1, lr.Pitch, 0, (GLubyte*)lr.pBits, 4, D3D_TEXTYPE_GENERIC, true, format, type, pixels);
+	pTex->UnlockRect(0);
+
+	if (FAILED(hr)) { pTex->Release(); return; }
+
+	// Draw textured quad at raster position using pre-transformed vertices
+	D3DState_AssureBeginScene();
+
+	float rasterX = D3DState.RasterPosState.position[0];
+	float rasterY = (float)D3DGlobal.hCurrentMode.Height - D3DState.RasterPosState.position[1];
+
+	struct DrawPixelVertex {
+		float x, y, z, rhw;
+		float u, v;
+	};
+	DrawPixelVertex verts[4] = {
+		{ rasterX,           rasterY - height, 0.5f, 1.0f, 0.0f, 0.0f },
+		{ rasterX + width,   rasterY - height, 0.5f, 1.0f, 1.0f, 0.0f },
+		{ rasterX,           rasterY,          0.5f, 1.0f, 0.0f, 1.0f },
+		{ rasterX + width,   rasterY,          0.5f, 1.0f, 1.0f, 1.0f },
+	};
+
+	// Save and set minimal render state for pixel drawing
+	DWORD oldFVF;
+	D3DGlobal.pDevice->GetFVF(&oldFVF);
+	LPDIRECT3DBASETEXTURE9 oldTex = nullptr;
+	D3DGlobal.pDevice->GetTexture(0, &oldTex);
+	DWORD oldLighting, oldFog, oldAlphaBlend, oldCull;
+	D3DGlobal.pDevice->GetRenderState(D3DRS_LIGHTING, &oldLighting);
+	D3DGlobal.pDevice->GetRenderState(D3DRS_FOGENABLE, &oldFog);
+	D3DGlobal.pDevice->GetRenderState(D3DRS_ALPHABLENDENABLE, &oldAlphaBlend);
+	D3DGlobal.pDevice->GetRenderState(D3DRS_CULLMODE, &oldCull);
+
+	D3DCache_SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+	D3DCache_SetTexture(0, pTex);
+	D3DCache_SetRenderState(D3DRS_LIGHTING, FALSE);
+	D3DCache_SetRenderState(D3DRS_FOGENABLE, FALSE);
+	D3DCache_SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	D3DCache_SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	D3DCache_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	D3DCache_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	D3DCache_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	D3DCache_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+
+	D3DGlobal.pDevice->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts, sizeof(DrawPixelVertex));
+	D3DCache_InvalidateStreams();
+
+	// Restore state
+	D3DCache_SetFVF(oldFVF);
+	D3DCache_SetTexture(0, oldTex);
+	if (oldTex) oldTex->Release();
+	D3DCache_SetRenderState(D3DRS_LIGHTING, oldLighting);
+	D3DCache_SetRenderState(D3DRS_FOGENABLE, oldFog);
+	D3DCache_SetRenderState(D3DRS_ALPHABLENDENABLE, oldAlphaBlend);
+	D3DCache_SetRenderState(D3DRS_CULLMODE, oldCull);
+	D3DState.TextureState.textureSamplerStateChanged = TRUE;
+	for (int i = 0; i < MAX_D3D_TMU; ++i)
+		D3DState.TextureState.textureEnvModeChanged[i] = TRUE;
+
+	pTex->Release();
 }
 
 OPENGL_API void WINAPI glGetPixelMapfv( GLenum map, GLfloat *values )
@@ -1706,101 +1882,137 @@ OPENGL_API void WINAPI glPixelZoom( GLfloat, GLfloat )
 	logPrintf("WARNING: glPixelZoom is not supported\n");
 }
 
-OPENGL_API void WINAPI glRasterPos2d( GLdouble, GLdouble )
+//==================================================================================
+// Raster position
+// Transform object coords through modelview+projection to get window coords
+//==================================================================================
+static void D3DPixels_SetRasterPos( GLfloat x, GLfloat y, GLfloat z, GLfloat w )
 {
-	logPrintf("WARNING: glRasterPos2d is not supported\n");
+	D3DXVECTOR4 objPos(x, y, z, w);
+	D3DXMATRIX mvp;
+
+	// Get modelview * projection
+	const D3DXMATRIX *mv = D3DGlobal.modelviewMatrixStack->top();
+	const D3DXMATRIX *proj = D3DGlobal.projectionMatrixStack->top();
+
+	D3DXMatrixMultiply(&mvp, mv, proj);
+
+	// Transform to clip coordinates
+	D3DXVECTOR4 clipPos;
+	D3DXVec4Transform(&clipPos, &objPos, &mvp);
+
+	// Check if the raster position is valid (not clipped)
+	if (clipPos.w != 0.0f) {
+		float ndcX = clipPos.x / clipPos.w;
+		float ndcY = clipPos.y / clipPos.w;
+		float ndcZ = clipPos.z / clipPos.w;
+
+		// Map to window coordinates
+		D3DState.RasterPosState.position[0] = D3DState.viewport.X + (ndcX + 1.0f) * 0.5f * D3DState.viewport.Width;
+		D3DState.RasterPosState.position[1] = D3DState.viewport.Y + (ndcY + 1.0f) * 0.5f * D3DState.viewport.Height;
+		D3DState.RasterPosState.position[2] = (ndcZ + 1.0f) * 0.5f;
+		D3DState.RasterPosState.position[3] = clipPos.w;
+		D3DState.RasterPosState.valid = TRUE;
+	} else {
+		D3DState.RasterPosState.valid = FALSE;
+	}
 }
-OPENGL_API void WINAPI glRasterPos2dv( const GLdouble* )
+
+OPENGL_API void WINAPI glRasterPos2d( GLdouble x, GLdouble y )
 {
-	logPrintf("WARNING: glRasterPos2dv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, 0.0f, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos2f( GLfloat, GLfloat )
+OPENGL_API void WINAPI glRasterPos2dv( const GLdouble *v )
 {
-	logPrintf("WARNING: glRasterPos2f is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], 0.0f, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos2fv( const GLfloat* )
+OPENGL_API void WINAPI glRasterPos2f( GLfloat x, GLfloat y )
 {
-	logPrintf("WARNING: glRasterPos2fv is not supported\n");
+	D3DPixels_SetRasterPos(x, y, 0.0f, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos2i( GLint, GLint )
+OPENGL_API void WINAPI glRasterPos2fv( const GLfloat *v )
 {
-	logPrintf("WARNING: glRasterPos2i is not supported\n");
+	D3DPixels_SetRasterPos(v[0], v[1], 0.0f, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos2iv( const GLint* )
+OPENGL_API void WINAPI glRasterPos2i( GLint x, GLint y )
 {
-	logPrintf("WARNING: glRasterPos2iv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, 0.0f, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos2s( GLshort, GLshort )
+OPENGL_API void WINAPI glRasterPos2iv( const GLint *v )
 {
-	logPrintf("WARNING: glRasterPos2s is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], 0.0f, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos2sv( const GLshort* )
+OPENGL_API void WINAPI glRasterPos2s( GLshort x, GLshort y )
 {
-	logPrintf("WARNING: glRasterPos2sv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, 0.0f, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos3d( GLdouble, GLdouble, GLdouble )
+OPENGL_API void WINAPI glRasterPos2sv( const GLshort *v )
 {
-	logPrintf("WARNING: glRasterPos3d is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], 0.0f, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos3dv( const GLdouble* )
+OPENGL_API void WINAPI glRasterPos3d( GLdouble x, GLdouble y, GLdouble z )
 {
-	logPrintf("WARNING: glRasterPos3dv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, (GLfloat)z, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos3f( GLfloat, GLfloat, GLfloat )
+OPENGL_API void WINAPI glRasterPos3dv( const GLdouble *v )
 {
-	logPrintf("WARNING: glRasterPos3f is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2], 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos3fv( const GLfloat* )
+OPENGL_API void WINAPI glRasterPos3f( GLfloat x, GLfloat y, GLfloat z )
 {
-	logPrintf("WARNING: glRasterPos3fv is not supported\n");
+	D3DPixels_SetRasterPos(x, y, z, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos3i( GLint, GLint, GLint )
+OPENGL_API void WINAPI glRasterPos3fv( const GLfloat *v )
 {
-	logPrintf("WARNING: glRasterPos3i is not supported\n");
+	D3DPixels_SetRasterPos(v[0], v[1], v[2], 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos3iv( const GLint* )
+OPENGL_API void WINAPI glRasterPos3i( GLint x, GLint y, GLint z )
 {
-	logPrintf("WARNING: glRasterPos3iv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, (GLfloat)z, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos3s( GLshort, GLshort, GLshort )
+OPENGL_API void WINAPI glRasterPos3iv( const GLint *v )
 {
-	logPrintf("WARNING: glRasterPos3s is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2], 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos3sv( const GLshort* )
+OPENGL_API void WINAPI glRasterPos3s( GLshort x, GLshort y, GLshort z )
 {
-	logPrintf("WARNING: glRasterPos3sv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, (GLfloat)z, 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos4d( GLdouble, GLdouble, GLdouble, GLdouble )
+OPENGL_API void WINAPI glRasterPos3sv( const GLshort *v )
 {
-	logPrintf("WARNING: glRasterPos4d is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2], 1.0f);
 }
-OPENGL_API void WINAPI glRasterPos4dv( const GLdouble* )
+OPENGL_API void WINAPI glRasterPos4d( GLdouble x, GLdouble y, GLdouble z, GLdouble w )
 {
-	logPrintf("WARNING: glRasterPos4dv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w);
 }
-OPENGL_API void WINAPI glRasterPos4f( GLfloat, GLfloat, GLfloat, GLfloat )
+OPENGL_API void WINAPI glRasterPos4dv( const GLdouble *v )
 {
-	logPrintf("WARNING: glRasterPos4f is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2], (GLfloat)v[3]);
 }
-OPENGL_API void WINAPI glRasterPos4fv( const GLfloat* )
+OPENGL_API void WINAPI glRasterPos4f( GLfloat x, GLfloat y, GLfloat z, GLfloat w )
 {
-	logPrintf("WARNING: glRasterPos4fv is not supported\n");
+	D3DPixels_SetRasterPos(x, y, z, w);
 }
-OPENGL_API void WINAPI glRasterPos4i( GLint, GLint, GLint, GLint )
+OPENGL_API void WINAPI glRasterPos4fv( const GLfloat *v )
 {
-	logPrintf("WARNING: glRasterPos4i is not supported\n");
+	D3DPixels_SetRasterPos(v[0], v[1], v[2], v[3]);
 }
-OPENGL_API void WINAPI glRasterPos4iv( const GLint* )
+OPENGL_API void WINAPI glRasterPos4i( GLint x, GLint y, GLint z, GLint w )
 {
-	logPrintf("WARNING: glRasterPos4iv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w);
 }
-OPENGL_API void WINAPI glRasterPos4s( GLshort, GLshort, GLshort, GLshort )
+OPENGL_API void WINAPI glRasterPos4iv( const GLint *v )
 {
-	logPrintf("WARNING: glRasterPos4s is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2], (GLfloat)v[3]);
 }
-OPENGL_API void WINAPI glRasterPos4sv( const GLshort* )
+OPENGL_API void WINAPI glRasterPos4s( GLshort x, GLshort y, GLshort z, GLshort w )
 {
-	logPrintf("WARNING: glRasterPos4sv is not supported\n");
+	D3DPixels_SetRasterPos((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w);
+}
+OPENGL_API void WINAPI glRasterPos4sv( const GLshort *v )
+{
+	D3DPixels_SetRasterPos((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2], (GLfloat)v[3]);
 }
 OPENGL_API void WINAPI glBitmap( GLsizei, GLsizei, GLfloat, GLfloat, GLfloat, GLfloat, const GLubyte* )
 {

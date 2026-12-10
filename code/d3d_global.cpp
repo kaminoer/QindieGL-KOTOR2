@@ -28,6 +28,7 @@
 #include "d3d_extension.hpp"
 #include "d3d_texture.hpp"
 #include "d3d_matrix_stack.hpp"
+#include "d3d_lists.hpp"
 
 //==================================================================================
 // D3D Global
@@ -36,6 +37,8 @@
 //==================================================================================
 
 D3DGlobal_t D3DGlobal;
+D3DStateCache_t D3DStateCache;
+int g_d3dCalls[D3DCALL_MAX];
 
 void D3DGlobal_Init( bool clearGlobals )
 {
@@ -58,6 +61,9 @@ void D3DGlobal_Init( bool clearGlobals )
 
 	if (!D3DGlobal.pObjectBuffer)
 		D3DGlobal.pObjectBuffer = new D3DObjectBuffer;
+
+	if (!g_pListManager)
+		g_pListManager = new D3DListManager;
 
 	for (int i = 0; i < D3D_TEXTARGET_MAX; ++i) {
 		if (!D3DGlobal.defaultTexture[i])
@@ -88,6 +94,9 @@ void D3DGlobal_Reset()
 
 	Sleep( 20 );
 	D3DGlobal.pDevice->Reset(&D3DGlobal.hPresentParams);
+	D3DCache_Invalidate();
+	if (D3DGlobal.gpuSkinMaxIndex)
+		D3DGlobal.pDevice->SetSoftwareVertexProcessing( TRUE );
 	Sleep( 20 );
 
 	D3DGlobal.pIMBuffer = new D3DIMBuffer;
@@ -153,6 +162,16 @@ void D3DGlobal_Cleanup( bool cleanupAll )
 		delete D3DGlobal.pObjectBuffer;
 		D3DGlobal.pObjectBuffer = nullptr;
 	}
+	if (D3DGlobal.accumBuffer.buffer) {
+		free(D3DGlobal.accumBuffer.buffer);
+		D3DGlobal.accumBuffer.buffer = nullptr;
+		D3DGlobal.accumBuffer.width = 0;
+		D3DGlobal.accumBuffer.height = 0;
+	}
+	if (g_pListManager) {
+		delete g_pListManager;
+		g_pListManager = nullptr;
+	}
 	if (D3DGlobal.pIMBuffer) {
 		delete D3DGlobal.pIMBuffer;
 		D3DGlobal.pIMBuffer = nullptr;
@@ -179,6 +198,7 @@ void D3DGlobal_Cleanup( bool cleanupAll )
 		D3DGlobal.pDevice->Release();
 		D3DGlobal.pDevice = nullptr;
 	}
+	D3DCache_Invalidate();
 
 	if (cleanupAll) {
 		// some invalid parms may cause D3D to be corrupted
@@ -230,6 +250,28 @@ DWORD D3DGlobal_GetRegistryValue( const char *key, const char *section, DWORD de
 		logPrintf("D3DGlobal_GetRegistryValue: RegOpenKeyEx(\"%s\") failed (error %u)\n", szKeyPath, returnStatus);
 	}
 
+	return defaultValue;
+}
+
+/*
+==================
+D3DGlobal_GetINIValue
+
+Returns a DWORD value from QindieGL.ini next to the DLL/EXE
+==================
+*/
+static DWORD D3DGlobal_GetINIValue( const char *section, const char *key, DWORD defaultValue )
+{
+	char iniPath[MAX_PATH];
+	// Try to locate INI next to the current module (the game exe directory)
+	if (GetModuleFileNameA(nullptr, iniPath, MAX_PATH)) {
+		char *lastSlash = strrchr(iniPath, '\\');
+		if (lastSlash) {
+			lastSlash[1] = '\0';
+			strncat_s(iniPath, "QindieGL.ini", MAX_PATH - 1);
+			return GetPrivateProfileIntA(section, key, (INT)defaultValue, iniPath);
+		}
+	}
 	return defaultValue;
 }
 
@@ -607,6 +649,7 @@ static bool D3DGlobal_SetupPresentParams( int width, int height, int bpp, BOOL w
 	D3DGlobal.hPresentParams.MultiSampleQuality = 0;
 	D3DGlobal.hPresentParams.SwapEffect = D3DSWAPEFFECT_DISCARD;
 	D3DGlobal.hPresentParams.hDeviceWindow = D3DGlobal.hWnd;
+	D3DGlobal.hPresentParams.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
 
 	D3DGlobal.multiSamples = 0;
 	if (D3DGlobal.settings.multisample) {
@@ -640,9 +683,31 @@ static bool D3DGlobal_SetupPresentParams( int width, int height, int bpp, BOOL w
 
 #define D3D_CONTEXT_MAGIC	0xBEEF
 
+// KOTOR's multisample probe (FUN_008344a0) creates a hidden "Test GL Window",
+// asks its context for the extension strings and wglChoosePixelFormatARB, then
+// deletes the context and destroys the window.
+static bool D3DGlobal_IsProbeWindow( HWND hWnd )
+{
+	char cls[64];
+	return hWnd && GetClassNameA( hWnd, cls, sizeof(cls) ) && !strcmp( cls, "Test GL Window" );
+}
+
 OPENGL_API HGLRC WINAPI wrap_wglCreateContext( HDC hdc )
 {
+	tracePrintf("wglCreateContext(hdc=0x%x)\n", hdc);
+	{
+		char cls[64] = "";
+		GetClassNameA( WindowFromDC( hdc ), cls, sizeof(cls) );
+		StartupMark( "wglCreateContext enter (window class \"%s\")", cls );
+	}
 	//logPrintf("wrap_wglCreateContext( %x )\n", hdc);
+
+	// Wait for KOTOR patcher thread to finish (handles DRM-encrypted Steam exe)
+	if (g_hPatchDone) {
+		logPrintf("wglCreateContext: waiting for KOTOR patcher to finish...\n");
+		WaitForSingleObject(g_hPatchDone, 15000);
+		logPrintf("wglCreateContext: patcher done, proceeding\n");
+	}
 
 	if (D3DGlobal.hGLRC)	//don't create multiple contexts
 	{
@@ -678,6 +743,7 @@ OPENGL_API HGLRC WINAPI wrap_wglCreateContext( HDC hdc )
 			return 0;
 		}
 		logPrintf("Direct3D initialized\n");
+		StartupMark( "Direct3DCreate9 done" );
 	}
 
 	// if a device was previously set up, return TRUE
@@ -691,6 +757,20 @@ OPENGL_API HGLRC WINAPI wrap_wglCreateContext( HDC hdc )
 	D3DGlobal.settings.projectionFix = D3DGlobal_GetRegistryValue( "ProjectionFix", "Settings", 0 );
 	D3DGlobal.settings.texcoordFix = D3DGlobal_GetRegistryValue( "TexCoordFix", "Settings", 0 );
 	D3DGlobal.settings.useSSE = D3DGlobal_GetRegistryValue( "UseSSE", "Settings", 0 );
+	D3DGlobal.settings.borderlessFullscreen = 0; // DISABLED — all borderless/res manipulation off
+	// D3DGlobal.settings.borderlessFullscreen = D3DGlobal_GetINIValue( "Display", "BorderlessFullscreen", 0 );
+	logPrintf("Settings: BorderlessFullscreen = %u\n", D3DGlobal.settings.borderlessFullscreen);
+	D3DGlobal.settings.remixProfile = D3DGlobal_GetINIValue( "Remix", "Enable", 0 );
+	logPrintf("Settings: RemixProfile = %u\n", D3DGlobal.settings.remixProfile);
+	D3DGlobal.settings.drawCache = D3DGlobal_GetINIValue( "Performance", "DrawCache", 1 );
+	D3DGlobal.settings.stateFilter = D3DGlobal_GetINIValue( "Performance", "StateFilter", 1 );
+	D3DGlobal.settings.contentCache = D3DGlobal_GetINIValue( "Performance", "ContentCache", 1 );
+	D3DGlobal.settings.titleStats = D3DGlobal_GetINIValue( "Performance", "TitleStats", 1 );
+	D3DGlobal.settings.gpuSkinning = D3DGlobal_GetINIValue( "Performance", "GpuSkinning", 1 );
+	D3DGlobal.settings.halfPixelFix = D3DGlobal_GetINIValue( "Display", "HalfPixelFix", 1 );
+	D3DGlobal.settings.guiClampEdges = D3DGlobal_GetINIValue( "Display", "GuiClampEdges", 1 );
+	logPrintf("Settings: DrawCache = %u, StateFilter = %u, TitleStats = %u, GpuSkinning = %u\n",
+		D3DGlobal.settings.drawCache, D3DGlobal.settings.stateFilter, D3DGlobal.settings.titleStats, D3DGlobal.settings.gpuSkinning);
 
 	D3DGlobal_CPU_Detect();
 
@@ -732,6 +812,68 @@ OPENGL_API HGLRC WINAPI wrap_wglCreateContext( HDC hdc )
 	logPrintf("\n");
 
 	BOOL isWindowed = winstyle & (WS_BORDER|WS_CAPTION|WS_CHILD);
+
+	// If the game creates a WS_POPUP window covering the full desktop,
+	// force D3D windowed mode. The window already looks fullscreen; exclusive
+	// mode causes minimize-on-focus-loss and conflicts with RTX Remix / overlays.
+	if (!isWindowed && (winstyle & WS_POPUP)) {
+		int screenW = GetSystemMetrics(SM_CXSCREEN);
+		int screenH = GetSystemMetrics(SM_CYSCREEN);
+		int clientW = clientrect.right - clientrect.left;
+		int clientH = clientrect.bottom - clientrect.top;
+		if (clientW >= screenW && clientH >= screenH) {
+			logPrintf("Detected WS_POPUP covering full desktop (%dx%d) — forcing windowed D3D mode\n", clientW, clientH);
+			isWindowed = 1;
+		}
+	}
+
+	// Borderless fullscreen: force windowed mode D3D, strip window decorations, resize to desktop
+	if (D3DGlobal.settings.borderlessFullscreen) {
+		isWindowed = 1;
+		HWND targetWnd = hwndParent ? hwndParent : D3DGlobal.hWnd;
+		// Save the game's configured resolution before we override it.
+		// glViewport uses this to detect stale Reshape calls.
+		D3DGlobal.settings.borderlessOldWidth = clientrect.right - clientrect.left;
+		D3DGlobal.settings.borderlessOldHeight = clientrect.bottom - clientrect.top;
+		// Remove borders and caption
+		LONG style = GetWindowLong(targetWnd, GWL_STYLE);
+		style &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+		style |= WS_POPUP;
+		SetWindowLong(targetWnd, GWL_STYLE, style);
+		// Remove extended styles (3D border, tool window)
+		LONG exStyle = GetWindowLong(targetWnd, GWL_EXSTYLE);
+		exStyle &= ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_DLGMODALFRAME | WS_EX_TOOLWINDOW);
+		SetWindowLong(targetWnd, GWL_EXSTYLE, exStyle);
+		// Resize to cover the full desktop
+		int screenW = GetSystemMetrics(SM_CXSCREEN);
+		int screenH = GetSystemMetrics(SM_CYSCREEN);
+		SetWindowPos(targetWnd, HWND_TOP, 0, 0, screenW, screenH, SWP_FRAMECHANGED | SWP_NOZORDER);
+		clientrect.left = 0;
+		clientrect.top = 0;
+		clientrect.right = screenW;
+		clientrect.bottom = screenH;
+		logPrintf("Borderless fullscreen enabled: %dx%d (game configured %dx%d)\n",
+		          screenW, screenH, D3DGlobal.settings.borderlessOldWidth, D3DGlobal.settings.borderlessOldHeight);
+
+		// Patch KotOR's internal screenWidth/screenHeight globals so the engine
+		// (CSWGuiManager::SetSize, Reshape, etc.) uses the desktop resolution.
+		// Without this the GUI manager thinks the screen is still 800x600 (or
+		// whatever swkotor.ini says) and the HUD renders in the top-left corner.
+		// screenWidth @ VA 0x0078d1d4 (ulong), screenHeight @ VA 0x0078d1d8 (ulong)
+#if 0 // DISABLED — patching screenWidth/Height doesn't fix HUD layout
+		{
+			volatile DWORD *pScreenWidth  = (volatile DWORD *)0x0078d1d4;
+			volatile DWORD *pScreenHeight = (volatile DWORD *)0x0078d1d8;
+			DWORD oldProtect;
+			if (VirtualProtect((LPVOID)pScreenWidth, 8, PAGE_READWRITE, &oldProtect)) {
+				*pScreenWidth  = (DWORD)screenW;
+				*pScreenHeight = (DWORD)screenH;
+				VirtualProtect((LPVOID)pScreenWidth, 8, oldProtect, &oldProtect);
+				logPrintf("Borderless: patched KotOR screenWidth/Height to %dx%d\n", screenW, screenH);
+			}
+		}
+#endif
+	}
 
 	if ((clientrect.right - clientrect.left <= 0) ||
 		(clientrect.bottom - clientrect.top <= 0)) {
@@ -779,10 +921,55 @@ OPENGL_API HGLRC WINAPI wrap_wglCreateContext( HDC hdc )
 	// such as timeGetTime (with timeBeginTime (1)); by default Quake's times *ARE* prone to FPU drift as they
 	// use doubles for storing the last time, which gradually creeps up to be nearer to the current time each
 	// frame.  Not using doubles for the stored times (i.e. switching them all to floats) would also help here.
-	logPrintf("wglCreateContext: creating pure device with hardware vertex processing\n");
-	hr = D3DGlobal.pD3D->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DGlobal.hWnd, 
-									   D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE | D3DCREATE_DISABLE_DRIVER_MANAGEMENT | D3DCREATE_PUREDEVICE,
-									   &D3DGlobal.hPresentParams, &D3DGlobal.pDevice );
+	// The probe only reads strings: build them from the adapter caps and skip the
+	// device. Under Remix a device isn't just slow to create, destroying one blocks
+	// until the mod asset loader it started has finished (~6 s).
+	if (D3DGlobal_IsProbeWindow( D3DGlobal.hWnd )) {
+		D3DADAPTER_IDENTIFIER9 adapterInfo;
+		if (SUCCEEDED( D3DGlobal.pD3D->GetAdapterIdentifier( D3DADAPTER_DEFAULT, 0, &adapterInfo ) ))
+			D3DGlobal.szRendererName = UTIL_AllocString( adapterInfo.Description );
+		D3DGlobal.maxActiveTMU = QINDIEGL_MIN( MAX_D3D_TMU, D3DGlobal.hD3DCaps.MaxSimultaneousTextures );
+		D3DGlobal.maxActiveLights = QINDIEGL_MIN( IMPL_MAX_LIGHTS, D3DGlobal.hD3DCaps.MaxActiveLights );
+		D3DExtension_BuildExtensionsString();
+		D3DGlobal.probeContext = true;
+		logPrintf("wglCreateContext: capability probe window, no device created\n");
+		StartupMark( "wglCreateContext: probe context, no device" );
+		return D3DGlobal.hGLRC;
+	}
+
+	// GPU skinning uses fixed-function indexed vertex blending with up to 18 bone
+	// matrices. DXVK (the Remix runtime) only uploads more than 8 of them while
+	// software vertex processing is on, which needs a mixed-VP device; it still
+	// blends on the GPU. Native D3D9 would really skin on the CPU in that mode,
+	// so by default GPU skinning is limited to the Remix runtime.
+	const bool remixRuntime = GetProcAddress( D3DGlobal.hD3DDll, "remixapi_InitializeLibrary" ) != nullptr;
+	const bool mixedVP = (D3DGlobal.settings.gpuSkinning == 1 && remixRuntime) || D3DGlobal.settings.gpuSkinning >= 2;
+	D3DGlobal.gpuSkinMaxIndex = 0;
+	logPrintf("wglCreateContext: Remix runtime %s\n", remixRuntime ? "detected" : "not detected");
+	hr = E_FAIL;
+	if (mixedVP) {
+		logPrintf("wglCreateContext: creating device with mixed vertex processing (GPU skinning)\n");
+		hr = D3DGlobal.pD3D->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DGlobal.hWnd, 
+										   D3DCREATE_MIXED_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE | D3DCREATE_DISABLE_DRIVER_MANAGEMENT,
+										   &D3DGlobal.hPresentParams, &D3DGlobal.pDevice );
+		if (FAILED(hr))
+			logPrintf("wglCreateContext: CreateDevice failed with error '%s'\n", DXGetErrorString9(hr));
+		else if (SUCCEEDED(D3DGlobal.pDevice->SetSoftwareVertexProcessing( TRUE )))
+			D3DGlobal.gpuSkinMaxIndex = 255;
+	}
+	if (SUCCEEDED(hr)) {
+		// mixed-VP device created above
+	} else if (D3DGlobal.settings.remixProfile) {
+		logPrintf("wglCreateContext: creating device with hardware vertex processing (no pure device for Remix)\n");
+		hr = D3DGlobal.pD3D->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DGlobal.hWnd, 
+										   D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE | D3DCREATE_DISABLE_DRIVER_MANAGEMENT,
+										   &D3DGlobal.hPresentParams, &D3DGlobal.pDevice );
+	} else {
+		logPrintf("wglCreateContext: creating pure device with hardware vertex processing\n");
+		hr = D3DGlobal.pD3D->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DGlobal.hWnd, 
+										   D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE | D3DCREATE_DISABLE_DRIVER_MANAGEMENT | D3DCREATE_PUREDEVICE,
+										   &D3DGlobal.hPresentParams, &D3DGlobal.pDevice );
+	}
 
 	if (FAILED(hr)) {
 		logPrintf("wglCreateContext: CreateDevice failed with error '%s'\n", DXGetErrorString9(hr));
@@ -811,6 +998,10 @@ OPENGL_API HGLRC WINAPI wrap_wglCreateContext( HDC hdc )
 		logPrintf("wglCreateContext: CreateDevice returned NULL\n");
 		return 0;
 	}
+
+	D3DCache_Invalidate();
+	StartupMark( "CreateDevice done" );
+	logPrintf("wglCreateContext: GPU skinning %s (max blend index %d)\n", D3DGlobal.gpuSkinMaxIndex ? "on" : "off", D3DGlobal.gpuSkinMaxIndex);
 
 	hr = D3DGlobal.pDevice->GetSwapChain( 0, &D3DGlobal.pSwapChain );
 	if (FAILED(hr)) {
@@ -906,9 +1097,12 @@ OPENGL_API BOOL WINAPI wrap_wglDeleteContext( HGLRC hglrc )
 	}
 
 	logPrintf("wglDeleteContext: deleting rendering context\n");
+	StartupMark( "wglDeleteContext%s", D3DGlobal.probeContext ? " (probe)" : "" );
 
 	D3DGlobal.hGLRC = (HGLRC)0;
+	D3DGlobal.probeContext = false;
 	D3DGlobal_Cleanup( false );
+	StartupMark( "wglDeleteContext done" );
 
 	// success
 	return TRUE;
@@ -926,11 +1120,12 @@ OPENGL_API HDC WINAPI wrap_wglGetCurrentDC()
 
 OPENGL_API BOOL WINAPI wrap_wglMakeCurrent(HDC hdc, HGLRC hglrc)
 {
+	tracePrintf("wglMakeCurrent(hdc=0x%x, hglrc=0x%x)\n", hdc, hglrc);
 	//logPrintf("wrap_wglMakeCurrent( %x, %x )\n", hdc, hglrc);
 
 	if (hglrc != nullptr && hdc != nullptr) {
 		if (!D3DGlobal.pDevice)
-			return FALSE;
+			return D3DGlobal.probeContext ? TRUE : FALSE;
 
 		//check if mode was switched
 		if (D3DGlobal.hDC != hdc) {
@@ -952,7 +1147,23 @@ OPENGL_API BOOL WINAPI wrap_wglMakeCurrent(HDC hdc, HGLRC hglrc)
 				return FALSE;
 			}
 
+			// D3DPOOL_DEFAULT buffers must be gone before Reset or it fails
+			if (D3DGlobal.pIMBuffer) {
+				delete D3DGlobal.pIMBuffer;
+				D3DGlobal.pIMBuffer = nullptr;
+			}
+			if (D3DGlobal.pVABuffer) {
+				delete D3DGlobal.pVABuffer;
+				D3DGlobal.pVABuffer = nullptr;
+			}
+
 			D3DGlobal.pDevice->Reset(&D3DGlobal.hPresentParams);
+			D3DCache_Invalidate();
+			if (D3DGlobal.gpuSkinMaxIndex)
+				D3DGlobal.pDevice->SetSoftwareVertexProcessing( TRUE );
+
+			D3DGlobal.pIMBuffer = new D3DIMBuffer;
+			D3DGlobal.pVABuffer = new D3DVABuffer;
 
 			if (D3DGlobal.pSystemMemRT) {
 				D3DGlobal.pSystemMemRT->Release();
@@ -984,13 +1195,288 @@ OPENGL_API BOOL WINAPI wrap_wglMakeCurrent(HDC hdc, HGLRC hglrc)
 	return TRUE;
 }
 
+int g_qglFrameCount = 0;
+int g_qglDumpFrame = -1; // armed by F9
+int g_qglForceVisible = -1; // armed by F10 — disable cull/alpha/stencil for one frame
+
+// full-screen readbacks (glCopyTexSubImage2D / glReadPixels) this frame
+int g_qglFramebufferCopies = 0;
+// QueryPerformanceCounter ticks spent inside GL draw calls / Present this frame
+long long g_qglDrawTicks = 0;
+long long g_qglPresentTicks = 0;
+long long g_qglKeyTicks = 0;		// draw cache key build + content hashing
+long long g_qglStateTicks = 0;		// D3DState_Check (state/texture/transform setup)
+long long g_qglIMTicks = 0;			// glEnd (immediate mode draws)
+long long g_qglStreamTicks = 0;		// streaming vertex conversion + ring lock/unlock
+long long g_qglSkinTicks = 0;		// CPU skinning (part of streaming)
+int g_qglGpuSkinDraws = 0;			// draws skinned by indexed vertex blending
+long long g_qglStreamTicksBy[VAREJ_MAX];	// streaming cost split by why the draw was not cached
+int g_qglStreamDrawsBy[VAREJ_MAX];
+int g_qglStreamVertsBy[VAREJ_MAX];
+int g_qglIMDraws = 0;
+
+// Counters defined in d3d_array.cpp
+extern int s_drawApiCalls;
+extern int s_lockCalls;
+extern int s_lockFails;
+extern int s_dipCalls;
+extern int s_dipSkips;
+
 OPENGL_API BOOL WINAPI wrap_wglSwapBuffers( HDC )
 {
+	StartupFinish();
+	++g_qglFrameCount;
+
+	// FPS counter plus per-frame wrapper stats: a short summary in the title and a
+	// full line per second in QindieGL_stats.log (next to the game exe)
+	{
+		static LARGE_INTEGER s_freq = {};
+		static LARGE_INTEGER s_lastTime = {};
+		static int s_framesSinceLastLog = 0;
+		static double s_draws = 0, s_hits = 0, s_streamed = 0, s_cached = 0;
+		static double s_stateIssued = 0, s_stateFiltered = 0, s_copies = 0;
+		static double s_rej[VAREJ_MAX] = {};
+		static double s_calls[D3DCALL_MAX] = {};
+		static double s_hashed = 0, s_drawTicks = 0, s_presentTicks = 0, s_keyTicks = 0, s_stateTicks = 0;
+		static double s_imTicks = 0, s_streamTicks = 0, s_imDraws = 0, s_skinTicks = 0, s_gpuSkinDraws = 0;
+		static double s_streamTicksBy[VAREJ_MAX], s_streamDrawsBy[VAREJ_MAX], s_streamVertsBy[VAREJ_MAX];
+		static FILE *s_statsFile = nullptr;
+		static int s_statsLines = 0;
+		if (s_freq.QuadPart == 0) {
+			QueryPerformanceFrequency(&s_freq);
+			QueryPerformanceCounter(&s_lastTime);
+		}
+		++s_framesSinceLastLog;
+		if (D3DGlobal.pVABuffer) {
+			const D3DVABuffer::Stats &st = D3DGlobal.pVABuffer->m_stats;
+			s_draws += st.draws;
+			s_hits += st.cacheHits;
+			s_streamed += st.streamedBytes;
+			s_cached += st.cachedBytes;
+			for (int r = 0; r < VAREJ_MAX; ++r)
+				s_rej[r] += st.rejects[r];
+			s_hashed += st.hashedBytes;
+		}
+		for (int c = 0; c < D3DCALL_MAX; ++c) {
+			s_calls[c] += g_d3dCalls[c];
+			g_d3dCalls[c] = 0;
+		}
+		s_drawTicks += (double)g_qglDrawTicks;
+		s_presentTicks += (double)g_qglPresentTicks;
+		s_keyTicks += (double)g_qglKeyTicks;
+		s_stateTicks += (double)g_qglStateTicks;
+		s_imTicks += (double)g_qglIMTicks;
+		s_streamTicks += (double)g_qglStreamTicks;
+		s_imDraws += g_qglIMDraws;
+		s_skinTicks += (double)g_qglSkinTicks;
+		g_qglSkinTicks = 0;
+		s_gpuSkinDraws += g_qglGpuSkinDraws;
+		g_qglGpuSkinDraws = 0;
+		for (int r = 0; r < VAREJ_MAX; ++r) {
+			s_streamTicksBy[r] += (double)g_qglStreamTicksBy[r];
+			s_streamDrawsBy[r] += g_qglStreamDrawsBy[r];
+			s_streamVertsBy[r] += g_qglStreamVertsBy[r];
+			g_qglStreamTicksBy[r] = 0;
+			g_qglStreamDrawsBy[r] = g_qglStreamVertsBy[r] = 0;
+		}
+		g_qglDrawTicks = g_qglPresentTicks = g_qglKeyTicks = g_qglStateTicks = g_qglIMTicks = g_qglStreamTicks = 0;
+		g_qglIMDraws = 0;
+		s_stateIssued += D3DStateCache.issued;
+		s_stateFiltered += D3DStateCache.filtered;
+		s_copies += g_qglFramebufferCopies;
+		D3DStateCache.issued = 0;
+		D3DStateCache.filtered = 0;
+		g_qglFramebufferCopies = 0;
+
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		double elapsed = (double)(now.QuadPart - s_lastTime.QuadPart) / (double)s_freq.QuadPart;
+		if (elapsed >= 1.0) {
+			const double fps = s_framesSinceLastLog / elapsed;
+			const double n = (double)s_framesSinceLastLog;
+			const double msPerTick = 1000.0 / (double)s_freq.QuadPart / n;
+			double totalCalls = 0;
+			for (int c = 0; c < D3DCALL_MAX; ++c)
+				totalCalls += s_calls[c];
+			char title[256];
+			if (D3DGlobal.settings.titleStats) {
+				_snprintf_s(title, sizeof(title), _TRUNCATE,
+					"QindieGL | %.1f fps (%.2f ms) | wrapper draws %.2f ms + GUI %.2f ms | %.0f D3D calls/f | %.0f%% cached | content cache %s (F7)",
+					fps, 1000.0 / fps, s_drawTicks * msPerTick, s_imTicks * msPerTick, totalCalls / n,
+					s_draws > 0 ? 100.0 * s_hits / s_draws : 0.0, D3DGlobal.settings.contentCache ? "on" : "off");
+
+				if (!s_statsFile || s_statsLines > 3000) {
+					if (s_statsFile) fclose(s_statsFile);
+					fopen_s(&s_statsFile, "QindieGL_stats.log", "w");
+					s_statsLines = 0;
+				}
+				if (s_statsFile) {
+					fprintf(s_statsFile,
+						"fps %.1f frame %.2f | VA draws %.2f ms (state %.2f, key+hash %.2f, stream fill %.2f, of it skinning %.2f) | IM %.2f ms (%.0f draws) | present %.2f"
+						" | draws %.0f cached %.0f%% cc=%d hashed %.2f MB | streamed %.2f MB, to cache %.2f MB"
+						" | gpu skin %.0f | rej cpu skin %.0f spec %.0f client %.0f dyn %.0f texgen %.0f new %.0f"
+						" | calls %.0f: draw %.0f rs %.0f tss %.0f ss %.0f tex %.0f xform %.0f fvf %.0f stream %.0f idx %.0f lock %.0f | filtered %.0f | fbcopy %.1f\n",
+						fps, 1000.0 / fps, s_drawTicks * msPerTick, s_stateTicks * msPerTick, s_keyTicks * msPerTick, s_streamTicks * msPerTick, s_skinTicks * msPerTick,
+						s_imTicks * msPerTick, s_imDraws / n, s_presentTicks * msPerTick,
+						s_draws / n, s_draws > 0 ? 100.0 * s_hits / s_draws : 0.0, (int)D3DGlobal.settings.contentCache, s_hashed / n / 1048576.0,
+						s_streamed / n / 1048576.0, s_cached / n / 1048576.0,
+						s_gpuSkinDraws / n, s_rej[VAREJ_SKIN] / n, s_rej[VAREJ_SPECULAR] / n, s_rej[VAREJ_CLIENT] / n,
+						s_rej[VAREJ_DYNAMIC] / n, s_rej[VAREJ_TEXGEN] / n, s_rej[VAREJ_NEW] / n,
+						totalCalls / n, s_calls[D3DCALL_DRAW] / n, s_calls[D3DCALL_RS] / n, s_calls[D3DCALL_TSS] / n, s_calls[D3DCALL_SS] / n,
+						s_calls[D3DCALL_TEX] / n, s_calls[D3DCALL_XFORM] / n, s_calls[D3DCALL_FVF] / n, s_calls[D3DCALL_STREAM] / n,
+						s_calls[D3DCALL_INDICES] / n, s_calls[D3DCALL_LOCK] / n, s_stateFiltered / n, s_copies / n);
+					// streamed (not cached) VA draws by reason: draws, vertices, fill+lock time per frame
+					static const char *const reasonNames[VAREJ_MAX] = { "uncached", "cpuskin", "spec", "client", "dyn", "texgen", "new" };
+					fprintf(s_statsFile, "    stream by reason:");
+					for (int r = 0; r < VAREJ_MAX; ++r)
+						if (s_streamDrawsBy[r] > 0)
+							fprintf(s_statsFile, " %s %.1f draws %.0f verts %.2f ms;", reasonNames[r],
+								s_streamDrawsBy[r] / n, s_streamVertsBy[r] / n, s_streamTicksBy[r] * msPerTick);
+					fprintf(s_statsFile, "\n");
+					fflush(s_statsFile);
+					++s_statsLines;
+				}
+			} else {
+				_snprintf_s(title, sizeof(title), _TRUNCATE, "QindieGL | FPS: %.1f", fps);
+			}
+			SetWindowTextA(D3DGlobal.hWnd, title);
+			s_framesSinceLastLog = 0;
+			s_lastTime = now;
+			s_draws = s_hits = s_streamed = s_cached = 0;
+			s_stateIssued = s_stateFiltered = s_copies = 0;
+			for (int r = 0; r < VAREJ_MAX; ++r)
+				s_rej[r] = 0;
+			for (int c = 0; c < D3DCALL_MAX; ++c)
+				s_calls[c] = 0;
+			s_hashed = s_drawTicks = s_presentTicks = s_keyTicks = s_stateTicks = s_imTicks = s_streamTicks = s_imDraws = s_skinTicks = s_gpuSkinDraws = 0;
+			for (int r = 0; r < VAREJ_MAX; ++r)
+				s_streamTicksBy[r] = s_streamDrawsBy[r] = s_streamVertsBy[r] = 0;
+		}
+	}
+
+	// Poll F11 to enable logging on demand
+	{
+		extern bool g_bLogEnabled;
+		extern void logEnable();
+		static bool s_f11WasDown = false;
+		bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+		if (f11Down && !s_f11WasDown && !g_bLogEnabled) {
+			logEnable();
+			logPrintf("=== Logging enabled via F11 on frame %d ===\n", g_qglFrameCount);
+		}
+		s_f11WasDown = f11Down;
+	}
+
+	// Poll F9 to arm one-shot dump on next frame
+	if (GetAsyncKeyState(VK_F9) & 0x8000) {
+		if (g_qglDumpFrame < 0) {
+			g_qglDumpFrame = g_qglFrameCount; // arm for next frame
+			logPrintf("=== DIPDUMP armed on frame %d (press F9) ===\n", g_qglDumpFrame);
+		}
+	} else {
+		// Key released — allow re-arming
+		if (g_qglDumpFrame == -2) g_qglDumpFrame = -1;
+	}
+
+	// F7 toggles the content cache live, for A/B comparisons
+	{
+		static bool s_f7WasDown = false;
+		bool f7Down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+		if (f7Down && !s_f7WasDown)
+			D3DGlobal.settings.contentCache = !D3DGlobal.settings.contentCache;
+		s_f7WasDown = f7Down;
+	}
+
+	// Poll F10 to arm force-visible mode (disable cull/alpha/stencil) for next frame
+	if (GetAsyncKeyState(VK_F10) & 0x8000) {
+		if (g_qglForceVisible < 0) {
+			g_qglForceVisible = g_qglFrameCount; // arm for next frame
+			logPrintf("=== FORCE-VISIBLE armed on frame %d (press F10) ===\n", g_qglForceVisible);
+		}
+	} else {
+		if (g_qglForceVisible == -2) g_qglForceVisible = -1;
+	}
+	// Disarm force-visible after the frame completes
+	if (g_qglForceVisible >= 0 && g_qglFrameCount == g_qglForceVisible + 1) {
+		logPrintf("=== FORCE-VISIBLE frame %d complete ===\n", g_qglForceVisible);
+		g_qglForceVisible = -2;
+	}
+
+	// End-of-frame summary for the dump frame
+	if (g_qglDumpFrame >= 0 && g_qglFrameCount == g_qglDumpFrame + 1) {
+		logPrintf("=== FRAME %d SUMMARY: drawAPICalls=%d lockCalls=%d lockFails=%d dipCalls=%d dipSkips=%d ===\n",
+			g_qglDumpFrame, s_drawApiCalls, s_lockCalls, s_lockFails, s_dipCalls, s_dipSkips);
+		// Reset counters and disarm
+		s_drawApiCalls = s_lockCalls = s_lockFails = s_dipCalls = s_dipSkips = 0;
+		g_qglDumpFrame = -2; // disarmed permanently until next F9
+	}
+
+	// Reset counters each frame (only while not dumping)
+	if (g_qglDumpFrame < 0) {
+		s_drawApiCalls = s_lockCalls = s_lockFails = s_dipCalls = s_dipSkips = 0;
+	}
+
+	static int s_swapCallCount = 0;
+	if (s_swapCallCount < 30) {
+		logPrintf("wrap_wglSwapBuffers ENTERED (call #%d, hGLRC=%p, pDevice=%p)\n", s_swapCallCount, D3DGlobal.hGLRC, D3DGlobal.pDevice);
+		s_swapCallCount++;
+	}
+	tracePrintf("wglSwapBuffers()\n");
 	if (!D3DGlobal.hGLRC)
 		return FALSE;
 
 	if (!D3DGlobal.pDevice)
 		return FALSE;
+
+	// Borderless fullscreen: keep KotOR's internal resolution state in sync with
+	// the actual backbuffer dimensions.  SetVideoMode runs before the GUI manager
+	// is created, so the initial CSWGuiManager::SetSize call is skipped, leaving
+	// viewport_width/height at 0.  Fix that here every frame.
+	static int s_swapLogCount = 0;
+#if 0 // DISABLED — SwapBuffers patching of GuiManager/screenWidth doesn't fix the HUD
+	if (D3DGlobal.settings.borderlessFullscreen) {
+		if (s_swapLogCount < 60) {
+			volatile DWORD *pDbgGuiMgr = (volatile DWORD *)0x007A39F4;
+			DWORD dbgMgr = *pDbgGuiMgr;
+			if (dbgMgr != 0) {
+				volatile short *pDbgVW = (volatile short *)(dbgMgr + 0x6C);
+				volatile short *pDbgVH = (volatile short *)(dbgMgr + 0x6E);
+				logPrintf("SwapBuf[%d]: guiMgr=%08X vw=%d vh=%d screenW=%d screenH=%d bb=%ux%u\n",
+				          s_swapLogCount, dbgMgr, (int)*pDbgVW, (int)*pDbgVH,
+				          *(volatile DWORD*)0x0078d1d4, *(volatile DWORD*)0x0078d1d8,
+				          D3DGlobal.hCurrentMode.Width, D3DGlobal.hCurrentMode.Height);
+			} else {
+				logPrintf("SwapBuf[%d]: guiMgr=NULL screenW=%d screenH=%d bb=%ux%u\n",
+				          s_swapLogCount,
+				          *(volatile DWORD*)0x0078d1d4, *(volatile DWORD*)0x0078d1d8,
+				          D3DGlobal.hCurrentMode.Width, D3DGlobal.hCurrentMode.Height);
+			}
+			s_swapLogCount++;
+		}
+		int bbW = (int)D3DGlobal.hCurrentMode.Width;
+		int bbH = (int)D3DGlobal.hCurrentMode.Height;
+		// Re-patch screenWidth / screenHeight globals (Reshape may overwrite them)
+		volatile DWORD *pSW = (volatile DWORD *)0x0078d1d4;
+		volatile DWORD *pSH = (volatile DWORD *)0x0078d1d8;
+		if ((int)*pSW != bbW || (int)*pSH != bbH) {
+			*pSW = (DWORD)bbW;
+			*pSH = (DWORD)bbH;
+		}
+		// Fix CSWGuiManager viewport_width / viewport_height through the global pointer
+		// GuiManager @ VA 0x007A39F4, viewport_width @ +0x6C (short), viewport_height @ +0x6E (short)
+		volatile DWORD *pGuiMgr = (volatile DWORD *)0x007A39F4;
+		DWORD mgr = *pGuiMgr;
+		if (mgr != 0) {
+			volatile short *pVW = (volatile short *)(mgr + 0x6C);
+			volatile short *pVH = (volatile short *)(mgr + 0x6E);
+			if (*pVW != (short)bbW || *pVH != (short)bbH) {
+				*pVW = (short)bbW;
+				*pVH = (short)bbH;
+				logPrintf("SwapBuffers: fixed CSWGuiManager viewport to %dx%d\n", bbW, bbH);
+			}
+		}
+	}
+#endif
 
 	// if we lost the device (e.g. on a mode switch, alt-tab, etc) we must try to recover it
 	if (D3DGlobal.deviceLost)
@@ -1058,10 +1544,15 @@ OPENGL_API BOOL WINAPI wrap_wglSwapBuffers( HDC )
 
 		HRESULT hr;
 		
+		LARGE_INTEGER presentStart, presentEnd;
+		QueryPerformanceCounter(&presentStart);
 		if (D3DGlobal.vSync)
 			hr = D3DGlobal.pDevice->Present( nullptr, nullptr, nullptr, nullptr );
 		else
-			hr = D3DGlobal.pSwapChain->Present( nullptr, nullptr, nullptr, nullptr, D3DPRESENT_DONOTWAIT );
+			hr = D3DGlobal.pSwapChain->Present( nullptr, nullptr, nullptr, nullptr, 0 );	// DONOTWAIT dropped finished frames on WASSTILLDRAWING
+
+		QueryPerformanceCounter(&presentEnd);
+		g_qglPresentTicks += presentEnd.QuadPart - presentStart.QuadPart;
 
 		if (hr != D3DERR_WASSTILLDRAWING) {
 			if (hr == D3DERR_DEVICELOST) {
@@ -1130,6 +1621,8 @@ static void DumpPixelFormat( PIXELFORMATDESCRIPTOR *pfd )
 
 OPENGL_API int WINAPI wrap_wglChoosePixelFormat( HDC, PIXELFORMATDESCRIPTOR *pfd ) 
 { 
+	logPrintf("wrap_wglChoosePixelFormat(pfd=%p)\n", pfd);
+	tracePrintf("wglChoosePixelFormat(pfd=%p, colorBits=%d)\n", pfd, pfd ? pfd->cColorBits : 0);
 	if ( pfd ) {
 		s_d3dPixelFormat.cColorBits = pfd->cColorBits;
 		D3DGlobal.iBPP = pfd->cColorBits;
@@ -1138,19 +1631,23 @@ OPENGL_API int WINAPI wrap_wglChoosePixelFormat( HDC, PIXELFORMATDESCRIPTOR *pfd
 	return 0;
 }
 
-OPENGL_API int WINAPI wrap_wglDescribePixelFormat( HDC, int, UINT, LPPIXELFORMATDESCRIPTOR pfd ) 
+OPENGL_API int WINAPI wrap_wglDescribePixelFormat( HDC, int iFormat, UINT nBytes, LPPIXELFORMATDESCRIPTOR pfd ) 
 { 
+	logPrintf("wrap_wglDescribePixelFormat(format=%d, bytes=%u, pfd=%p)\n", iFormat, nBytes, pfd);
 	if ( pfd ) memcpy( pfd, &s_d3dPixelFormat, sizeof(s_d3dPixelFormat) );
 	return 1;
 }
 
 OPENGL_API int WINAPI wrap_wglGetPixelFormat( HDC ) 
 { 
+	logPrintf("wrap_wglGetPixelFormat()\n");
 	return 1;
 }
 
-OPENGL_API BOOL WINAPI wrap_wglSetPixelFormat( HDC, int, CONST PIXELFORMATDESCRIPTOR* ) 
+OPENGL_API BOOL WINAPI wrap_wglSetPixelFormat( HDC, int iFormat, CONST PIXELFORMATDESCRIPTOR* ppfd ) 
 { 
+	logPrintf("wrap_wglSetPixelFormat(format=%d)\n", iFormat);
+	tracePrintf("wglSetPixelFormat()\n");
 	// just silently pass the PFD through unmodified
 	return TRUE;
 }
@@ -1185,13 +1682,17 @@ OPENGL_API BOOL WINAPI wrap_wglRealizeLayerPalette( HDC, int, BOOL )
 	return FALSE;
 }
 
-OPENGL_API BOOL WINAPI wrap_wglSwapLayerBuffers( HDC, UINT )
+OPENGL_API BOOL WINAPI wrap_wglSwapLayerBuffers( HDC hdc, UINT fuPlanes )
 {
-	return FALSE;
+	logPrintf("wglSwapLayerBuffers(hdc=%p, planes=0x%x)\n", hdc, fuPlanes);
+	tracePrintf("wglSwapLayerBuffers(hdc=%p, planes=0x%x)\n", hdc, fuPlanes);
+	// Delegate to our SwapBuffers implementation
+	return wrap_wglSwapBuffers(hdc);
 }
 
-OPENGL_API BOOL WINAPI wrap_wglShareLists( HGLRC, HGLRC )
+OPENGL_API BOOL WINAPI wrap_wglShareLists( HGLRC hglrc1, HGLRC hglrc2 )
 {
+	tracePrintf("wglShareLists(%p, %p)\n", hglrc1, hglrc2);
 	return TRUE;
 }
 OPENGL_API BOOL WINAPI wrap_wglUseFontBitmapsA( HDC, DWORD, DWORD, DWORD )
